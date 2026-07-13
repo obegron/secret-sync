@@ -14,7 +14,7 @@ Example values override:
 ```yaml
 image:
   repository: docker.io/obegron/secret-sync-controller
-  tag: "0.2.0" # optional; defaults to chart appVersion
+  tag: "0.4.1" # optional; defaults to chart appVersion
 
 controller:
   syncMode: push
@@ -43,7 +43,7 @@ helm template secret-sync-controller \
 RBAC behavior:
 
 - default: renders `ClusterRole` + `ClusterRoleBinding`
-- source mode renders `Role` + `RoleBinding`
+- source mode renders `Role` + `RoleBinding` in `controller.sourceNamespace` (or the release namespace when unset)
 - set `rbac.namespaced=true` to force namespaced RBAC for host-side push deployments that only need to read source secrets in their own namespace
 
 Kubeconfig endpoint:

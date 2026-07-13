@@ -8,6 +8,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
@@ -54,6 +55,9 @@ func loadRuntimeConfig() (runtimeConfig, map[string]struct{}, error) {
 	if err != nil {
 		return runtimeConfig{}, nil, fmt.Errorf("invalid PULL_NAMESPACE_ISOLATION: %w", err)
 	}
+	if pullNamespaceIsolation && syncMode != modePull {
+		return runtimeConfig{}, nil, errors.New("PULL_NAMESPACE_ISOLATION is only supported when SYNC_MODE=pull")
+	}
 
 	podNamespace := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
 	sourceNamespace := strings.TrimSpace(os.Getenv("SOURCE_NAMESPACE"))
@@ -73,6 +77,12 @@ func loadRuntimeConfig() (runtimeConfig, map[string]struct{}, error) {
 		return runtimeConfig{}, nil, fmt.Errorf("invalid ALLOWED_SYNC_TARGETS: %w", err)
 	}
 
+	defaultDeletePolicyRaw := envOrDefault("DEFAULT_DELETE_POLICY", "delete")
+	defaultDeletePolicy := normalizeDeletePolicy(defaultDeletePolicyRaw)
+	if defaultDeletePolicy == "" {
+		return runtimeConfig{}, nil, fmt.Errorf("invalid DEFAULT_DELETE_POLICY %q (expected %q or %q)", defaultDeletePolicyRaw, "delete", "retain")
+	}
+
 	cfg := runtimeConfig{
 		syncMode:               syncMode,
 		sourceProvider:         sourceProvider,
@@ -85,7 +95,7 @@ func loadRuntimeConfig() (runtimeConfig, map[string]struct{}, error) {
 		podNamespace:           podNamespace,
 		sourceNamespace:        sourceNamespace,
 		targetNamespace:        strings.TrimSpace(os.Getenv("TARGET_NAMESPACE")),
-		defaultDeletePolicy:    normalizeDeletePolicy(envOrDefault("DEFAULT_DELETE_POLICY", "delete")),
+		defaultDeletePolicy:    defaultDeletePolicy,
 		metricsBindAddress:     envOrDefault("METRICS_BIND_ADDRESS", ":8080"),
 		pullNamespaceIsolation: pullNamespaceIsolation,
 		bridgeBaseURL:          strings.TrimSpace(os.Getenv("BRIDGE_BASE_URL")),
@@ -112,6 +122,9 @@ func loadRuntimeConfig() (runtimeConfig, map[string]struct{}, error) {
 	if err != nil {
 		return runtimeConfig{}, nil, fmt.Errorf("invalid BRIDGE_POLL_INTERVAL: %w", err)
 	}
+	if cfg.bridgePollInterval <= 0 {
+		return runtimeConfig{}, nil, errors.New("BRIDGE_POLL_INTERVAL must be greater than zero")
+	}
 
 	if cfg.targetNamespace == "" {
 		cfg.targetNamespace = cfg.podNamespace
@@ -128,8 +141,27 @@ func loadRuntimeConfig() (runtimeConfig, map[string]struct{}, error) {
 	if cfg.syncMode == modePull && cfg.sourceNamespace == cfg.targetNamespace && cfg.hostAPIServer == "" && cfg.hostKubeconfig == "" {
 		return runtimeConfig{}, nil, fmt.Errorf("invalid configuration: SOURCE_NAMESPACE and TARGET_NAMESPACE cannot be the same (%q) when running in pull mode on the same cluster", cfg.sourceNamespace)
 	}
+	if err := validateNamespace("POD_NAMESPACE", cfg.podNamespace); err != nil {
+		return runtimeConfig{}, nil, err
+	}
+	if err := validateNamespace("SOURCE_NAMESPACE", cfg.sourceNamespace); err != nil {
+		return runtimeConfig{}, nil, err
+	}
+	if err := validateNamespace("TARGET_NAMESPACE", cfg.targetNamespace); err != nil {
+		return runtimeConfig{}, nil, err
+	}
 
 	return cfg, allowedTargetIDs, nil
+}
+
+func validateNamespace(name, namespace string) error {
+	if namespace == "" {
+		return nil
+	}
+	if errs := validation.IsDNS1123Label(namespace); len(errs) > 0 {
+		return fmt.Errorf("invalid %s %q: %s", name, namespace, strings.Join(errs, ", "))
+	}
+	return nil
 }
 
 func loadConfig(kubeconfig string) (*rest.Config, error) {

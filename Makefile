@@ -35,7 +35,7 @@ VCLUSTER_CONTROLLER_RELEASE ?= secret-sync-controller
 VCLUSTER_HOST_ACCESS_SECRET ?= secret-sync-host-access
 VCLUSTER_HOST_ACCESS_SA ?= secret-sync-vcluster-host
 
-.PHONY: help tidy fmt vet build build-oidc-helper test docker-build-local docker-build docker-push show-version set-version scan-image run run-oidc-helper clean check-tools integration-up integration-test integration-test-pull integration-test-vcluster integration-test-vcluster-bridge integration-test-collision integration-down
+.PHONY: help tidy tidy-check fmt fmt-check vet test test-race check helm-lint build build-oidc-helper docker-build-local docker-build docker-push show-version set-version scan-image run run-oidc-helper clean check-tools integration-up integration-test integration-test-pull integration-test-vcluster integration-test-vcluster-bridge integration-test-collision integration-down
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "; print "Targets:"} /^[a-zA-Z0-9_.-]+:.*## / {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -44,7 +44,13 @@ tidy: ## Run go mod tidy
 	go mod tidy
 
 fmt: ## Format Go code
-	gofmt -w ./cmd
+	gofmt -w ./cmd ./internal
+
+tidy-check: ## Verify Go module files are tidy
+	go mod tidy -diff
+
+fmt-check: ## Verify Go code is formatted
+	@test -z "$$(gofmt -l ./cmd ./internal)" || { gofmt -l ./cmd ./internal; exit 1; }
 
 vet: ## Run go vet
 	go vet ./...
@@ -57,6 +63,14 @@ build-oidc-helper: ## Build OIDC helper binary
 
 test: ## Run unit tests
 	go test ./...
+
+test-race: ## Run unit tests with the race detector
+	go test -race ./...
+
+check: fmt-check tidy-check vet test ## Run the local Go quality gate
+
+helm-lint: ## Lint the Helm chart
+	helm lint charts/secret-sync-controller
 
 docker-build-local: ## Build local container image for current architecture
 	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE_NAME):$(VERSION) -t $(IMAGE_NAME):latest .
@@ -193,13 +207,20 @@ integration-test: integration-up ## Run full integration test and validate synce
 integration-test-pull: integration-up ## Run pull-mode integration test with static OIDC helper
 	@set -euo pipefail; \
 	mkdir -p "$(INTEGRATION_TMP_DIR)"; \
-		kubectl -n "$(CONTROLLER_NAMESPACE)" set env deployment/secret-sync-controller \
-			SYNC_MODE=pull \
-			SOURCE_NAMESPACE="$(SOURCE_NAMESPACE)" \
-			TARGET_NAMESPACE="$(CLUSTER_TARGET_NAMESPACE)" \
-			HOST_API_SERVER="" \
-			PULL_NAMESPACE_ISOLATION=false \
-			ALLOWED_SYNC_TARGETS=""; \
+	INTEGRATION_IMAGE_OVERRIDE="$(INTEGRATION_IMAGE)"; \
+	INTEGRATION_IMAGE_REPOSITORY=$${INTEGRATION_IMAGE_OVERRIDE%:*}; \
+	INTEGRATION_IMAGE_TAG=$${INTEGRATION_IMAGE_OVERRIDE##*:}; \
+	HELM_CACHE_HOME="$(INTEGRATION_HELM_DIR)/cache" HELM_CONFIG_HOME="$(INTEGRATION_HELM_DIR)/config" HELM_DATA_HOME="$(INTEGRATION_HELM_DIR)/data" \
+	helm upgrade --install secret-sync-controller ./charts/secret-sync-controller \
+		--namespace "$(CONTROLLER_NAMESPACE)" \
+		--set-string image.repository="$$INTEGRATION_IMAGE_REPOSITORY" \
+		--set-string image.tag="$$INTEGRATION_IMAGE_TAG" \
+		--set-string controller.syncMode=pull \
+		--set-string controller.sourceNamespace="$(SOURCE_NAMESPACE)" \
+		--set-string controller.targetNamespace="$(CLUSTER_TARGET_NAMESPACE)" \
+		--set-string controller.hostAPIServer="" \
+		--set controller.pullNamespaceIsolation=false \
+		--set-string controller.allowedSyncTargets=""; \
 	kubectl -n "$(CONTROLLER_NAMESPACE)" rollout status deployment/secret-sync-controller --timeout=180s; \
 	printf '%s\n' '{"issuer":"https://kubernetes.default.svc","jwks_uri":"https://placeholder.invalid/openid/v1/jwks","response_types_supported":["id_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256"]}' > "$(INTEGRATION_TMP_DIR)/static-oidc-config.json"; \
 	printf '%s\n' '{"keys":[]}' > "$(INTEGRATION_TMP_DIR)/static-jwks.json"; \

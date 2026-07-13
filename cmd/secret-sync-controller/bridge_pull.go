@@ -61,6 +61,11 @@ func (c *controller) runPullBridge(ctx context.Context) {
 	for {
 		start := time.Now()
 		next, err := c.syncBridgePull(ctx, known)
+		if next != nil {
+			// A completed fetch means the bridge dependency is reachable even when
+			// an individual Secret has a reconciliation error.
+			c.ready.Store(true)
+		}
 		if err != nil {
 			c.metrics.reconcileErrors.Add(1)
 			c.metrics.bridgePollErrors.Add(1)
@@ -72,7 +77,6 @@ func (c *controller) runPullBridge(ctx context.Context) {
 			c.metrics.bridgePollSuccess.Add(1)
 			c.recordSuccess(time.Since(start))
 			c.logVerbosef("bridge poll succeeded baseURL=%s secrets=%d", c.cfg.bridgeBaseURL, len(next))
-			c.ready.Store(true)
 		}
 
 		select {
@@ -86,7 +90,7 @@ func (c *controller) runPullBridge(ctx context.Context) {
 func (c *controller) syncBridgePull(ctx context.Context, previous map[string]*corev1.Secret) (map[string]*corev1.Secret, error) {
 	secrets, err := c.fetchBridgeSecrets(ctx)
 	if err != nil {
-		return previous, err
+		return nil, err
 	}
 
 	current := make(map[string]*corev1.Secret, len(secrets))

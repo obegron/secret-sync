@@ -11,6 +11,7 @@ import (
 	"log"
 	"math/big"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -21,8 +22,9 @@ import (
 type Verifier struct {
 	issuerMap       map[string][]string
 	allowedSubjects map[string]struct{}
-	keys            map[string]interface{}
+	keys            map[string]map[string]interface{}
 	mu              sync.RWMutex
+	refreshMu       sync.Mutex
 }
 
 type OpenIDConfig struct {
@@ -61,7 +63,7 @@ func NewVerifier(issuerMappings []string, allowedSubjects map[string]struct{}) (
 	return &Verifier{
 		issuerMap:       issuerMap,
 		allowedSubjects: allowedSubjects,
-		keys:            map[string]interface{}{},
+		keys:            map[string]map[string]interface{}{},
 	}, nil
 }
 
@@ -70,15 +72,25 @@ func ParseIssuerMapping(raw string) (string, string, error) {
 	if raw == "" {
 		return "", "", errors.New("empty issuer mapping")
 	}
-	parts := strings.Split(raw, "=")
-	switch len(parts) {
-	case 1:
-		return raw, raw, nil
-	case 2:
-		return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), nil
-	default:
-		return "", "", fmt.Errorf("invalid issuer mapping %q", raw)
+	issuer := raw
+	discoveryURL := raw
+	mappingIndex := -1
+	for _, marker := range []string{"=http://", "=https://"} {
+		if index := strings.Index(raw, marker); index >= 0 && (mappingIndex < 0 || index < mappingIndex) {
+			mappingIndex = index
+		}
 	}
+	if mappingIndex >= 0 {
+		issuer = strings.TrimSpace(raw[:mappingIndex])
+		discoveryURL = strings.TrimSpace(raw[mappingIndex+1:])
+	}
+	if err := validateAbsoluteHTTPURL("issuer", issuer); err != nil {
+		return "", "", fmt.Errorf("invalid issuer mapping %q: %w", raw, err)
+	}
+	if err := validateAbsoluteHTTPURL("discovery URL", discoveryURL); err != nil {
+		return "", "", fmt.Errorf("invalid issuer mapping %q: %w", raw, err)
+	}
+	return issuer, discoveryURL, nil
 }
 
 func (v *Verifier) AuthenticateRequest(r *http.Request) (*jwt.RegisteredClaims, error) {
@@ -88,7 +100,13 @@ func (v *Verifier) AuthenticateRequest(r *http.Request) (*jwt.RegisteredClaims, 
 	}
 	tokenString := strings.TrimSpace(header[len("Bearer "):])
 	claims := &jwt.RegisteredClaims{}
-	token, err := jwt.ParseWithClaims(tokenString, claims, v.keyFunc, jwt.WithValidMethods([]string{"RS256", "ES256", "ES384", "ES512"}))
+	token, err := jwt.ParseWithClaims(
+		tokenString,
+		claims,
+		v.keyFunc,
+		jwt.WithValidMethods([]string{"RS256", "ES256", "ES384", "ES512"}),
+		jwt.WithExpirationRequired(),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -118,9 +136,8 @@ func (v *Verifier) keyFunc(token *jwt.Token) (interface{}, error) {
 	if !ok || strings.TrimSpace(kid) == "" {
 		return nil, errors.New("missing kid in token header")
 	}
-	keyID := claims.Issuer + "|" + kid
 	v.mu.RLock()
-	key := v.keys[keyID]
+	key := v.keys[claims.Issuer][kid]
 	v.mu.RUnlock()
 	if key != nil {
 		return key, nil
@@ -129,7 +146,7 @@ func (v *Verifier) keyFunc(token *jwt.Token) (interface{}, error) {
 		return nil, err
 	}
 	v.mu.RLock()
-	key = v.keys[keyID]
+	key = v.keys[claims.Issuer][kid]
 	v.mu.RUnlock()
 	if key == nil {
 		return nil, fmt.Errorf("key not found for issuer %q kid %q", claims.Issuer, kid)
@@ -138,6 +155,9 @@ func (v *Verifier) keyFunc(token *jwt.Token) (interface{}, error) {
 }
 
 func (v *Verifier) refreshKeys(issuer string) error {
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
+
 	discoveryURLs, ok := v.issuerMap[issuer]
 	if !ok {
 		return fmt.Errorf("unknown issuer %q", issuer)
@@ -194,16 +214,26 @@ func (v *Verifier) refreshKeys(issuer string) error {
 		return lastErr
 	}
 
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	parsedKeys := make(map[string]interface{}, len(allKeys))
 	for _, item := range allKeys {
+		if strings.TrimSpace(item.Kid) == "" {
+			log.Printf("ignore JWK without kid for issuer %s", issuer)
+			continue
+		}
 		pubKey, err := ParseJWK(item)
 		if err != nil {
 			log.Printf("ignore unsupported JWK %q for issuer %s: %v", item.Kid, issuer, err)
 			continue
 		}
-		v.keys[issuer+"|"+item.Kid] = pubKey
+		parsedKeys[item.Kid] = pubKey
 	}
+	if len(parsedKeys) == 0 {
+		return fmt.Errorf("no supported keys fetched for issuer %q", issuer)
+	}
+
+	v.mu.Lock()
+	v.keys[issuer] = parsedKeys
+	v.mu.Unlock()
 	return nil
 }
 
@@ -229,7 +259,18 @@ func parseRSAPublicKey(nStr, eStr string) (*rsa.PublicKey, error) {
 	}
 	n := new(big.Int).SetBytes(nBytes)
 	eInt := new(big.Int).SetBytes(eBytes)
-	return &rsa.PublicKey{N: n, E: int(eInt.Int64())}, nil
+	if n.Sign() <= 0 {
+		return nil, errors.New("RSA modulus must be positive")
+	}
+	if !eInt.IsInt64() {
+		return nil, errors.New("RSA exponent is too large")
+	}
+	e := eInt.Int64()
+	maxInt := int64(^uint(0) >> 1)
+	if e < 3 || e > maxInt || e%2 == 0 {
+		return nil, fmt.Errorf("invalid RSA exponent %d", e)
+	}
+	return &rsa.PublicKey{N: n, E: int(e)}, nil
 }
 
 func parseECPublicKey(crv, xStr, yStr string) (*ecdsa.PublicKey, error) {
@@ -253,9 +294,24 @@ func parseECPublicKey(crv, xStr, yStr string) (*ecdsa.PublicKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ecdsa.PublicKey{
+	key := &ecdsa.PublicKey{
 		Curve: curve,
 		X:     new(big.Int).SetBytes(xBytes),
 		Y:     new(big.Int).SetBytes(yBytes),
-	}, nil
+	}
+	if !curve.IsOnCurve(key.X, key.Y) {
+		return nil, errors.New("EC coordinates are not on the selected curve")
+	}
+	return key, nil
+}
+
+func validateAbsoluteHTTPURL(name, raw string) error {
+	parsed, err := url.ParseRequestURI(raw)
+	if err != nil {
+		return fmt.Errorf("%s %q is not a valid URL: %w", name, raw, err)
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return fmt.Errorf("%s %q must be an absolute HTTP(S) URL", name, raw)
+	}
+	return nil
 }

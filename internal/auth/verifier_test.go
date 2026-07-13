@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -33,6 +34,18 @@ func TestParseIssuerMapping(t *testing.T) {
 			input:   "https://issuer.example.com",
 			wantIss: "https://issuer.example.com",
 			wantURL: "https://issuer.example.com",
+		},
+		{
+			name:    "equals in discovery query",
+			input:   "https://issuer.example.com=https://discovery.example.com/oidc?environment=prod",
+			wantIss: "https://issuer.example.com",
+			wantURL: "https://discovery.example.com/oidc?environment=prod",
+		},
+		{
+			name:    "equals in unmapped issuer query",
+			input:   "https://issuer.example.com/oidc?environment=prod",
+			wantIss: "https://issuer.example.com/oidc?environment=prod",
+			wantURL: "https://issuer.example.com/oidc?environment=prod",
 		},
 		{
 			name:    "empty string",
@@ -88,6 +101,17 @@ func TestParseJWK_RSA(t *testing.T) {
 	}
 }
 
+func TestParseJWKRejectsInvalidRSAExponent(t *testing.T) {
+	_, err := ParseJWK(JWK{
+		Kty: "RSA",
+		N:   base64.RawURLEncoding.EncodeToString(big.NewInt(17).Bytes()),
+		E:   base64.RawURLEncoding.EncodeToString(big.NewInt(2).Bytes()),
+	})
+	if err == nil {
+		t.Fatal("ParseJWK() expected invalid exponent error")
+	}
+}
+
 func TestVerifierAuthenticateRequest(t *testing.T) {
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -98,7 +122,7 @@ func TestVerifierAuthenticateRequest(t *testing.T) {
 	const kid = "test-key"
 	const subject = "system:serviceaccount:secret-sync-vcluster-system:secret-sync-controller"
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newIPv4TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
 			_ = json.NewEncoder(w).Encode(OpenIDConfig{
@@ -158,13 +182,31 @@ func TestVerifierAuthenticateRequest(t *testing.T) {
 			t.Fatal("AuthenticateRequest() expected expiration rejection")
 		}
 	})
+
+	t.Run("missing expiration", func(t *testing.T) {
+		token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.RegisteredClaims{
+			Issuer:   issuer,
+			Subject:  subject,
+			IssuedAt: jwt.NewNumericDate(time.Now().Add(-time.Minute)),
+		})
+		token.Header["kid"] = kid
+		tokenString, err := token.SignedString(privateKey)
+		if err != nil {
+			t.Fatalf("SignedString() error = %v", err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "http://bridge.test/bridge/v1/secrets", nil)
+		req.Header.Set("Authorization", "Bearer "+tokenString)
+		if _, err := verifier.AuthenticateRequest(req); err == nil {
+			t.Fatal("AuthenticateRequest() expected missing expiration rejection")
+		}
+	})
 }
 
 func TestVerifierDiscoveryFailures(t *testing.T) {
 	const issuer = "https://issuer.example.com"
 
 	t.Run("issuer mismatch from discovery", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := newIPv4TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/.well-known/openid-configuration":
 				_ = json.NewEncoder(w).Encode(OpenIDConfig{
@@ -191,7 +233,7 @@ func TestVerifierDiscoveryFailures(t *testing.T) {
 	})
 
 	t.Run("jwks status failure", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := newIPv4TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/.well-known/openid-configuration":
 				_ = json.NewEncoder(w).Encode(OpenIDConfig{
@@ -252,4 +294,18 @@ func serverURL(t *testing.T, r *http.Request) string {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host
+}
+
+func newIPv4TestServer(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() error = %v", err)
+	}
+	server := &httptest.Server{
+		Listener: listener,
+		Config:   &http.Server{Handler: handler},
+	}
+	server.Start()
+	return server
 }

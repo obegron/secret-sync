@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -32,13 +33,9 @@ func (c *controller) reconcileIntoNamespace(ctx context.Context, targetClient ku
 
 	desired := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      targetName,
-			Namespace: targetNamespace,
-			Annotations: map[string]string{
-				annManagedBy: controllerName,
-				annSourceRef: fmt.Sprintf("%s/%s", src.Namespace, src.Name),
-				annChecksum:  checksum,
-			},
+			Name:        targetName,
+			Namespace:   targetNamespace,
+			Annotations: managedTargetAnnotations(nil, expectedSourceRef, checksum),
 		},
 		Type:      src.Type,
 		Data:      src.Data,
@@ -67,8 +64,14 @@ func (c *controller) reconcileIntoNamespace(ctx context.Context, targetClient ku
 		c.emitWarningEvent(ctx, src, eventReasonTargetOwned, msg)
 		return errors.New(msg)
 	}
+	desired.Labels = maps.Clone(existing.Labels)
+	desired.Annotations = managedTargetAnnotations(existing.Annotations, expectedSourceRef, checksum)
 
-	if existing.Annotations[annChecksum] == checksum {
+	existingChecksum, err := secretChecksum(existing)
+	if err != nil {
+		return fmt.Errorf("compute existing target checksum: %w", err)
+	}
+	if existing.Annotations[annChecksum] == checksum && existingChecksum == checksum {
 		c.logVerbosef("skip update source=%s/%s target=%s targetSecret=%s/%s: checksum unchanged", src.Namespace, src.Name, targetID, targetNamespace, targetName)
 		return nil
 	}
@@ -97,6 +100,17 @@ func (c *controller) reconcileIntoNamespace(ctx context.Context, targetClient ku
 		c.logReconcileAction("updated", src, targetID, targetNamespace, targetName)
 	}
 	return updateErr
+}
+
+func managedTargetAnnotations(existing map[string]string, sourceRef, checksum string) map[string]string {
+	annotations := maps.Clone(existing)
+	if annotations == nil {
+		annotations = make(map[string]string, 3)
+	}
+	annotations[annManagedBy] = controllerName
+	annotations[annSourceRef] = sourceRef
+	annotations[annChecksum] = checksum
+	return annotations
 }
 
 func (c *controller) isTargetAllowed(target syncTarget) bool {

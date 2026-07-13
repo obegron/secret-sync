@@ -151,17 +151,26 @@ func (c *controller) serveHTTP(ctx context.Context) {
 	mux.HandleFunc("/openid/v1/jwks", c.handleJWKSProxy)
 
 	server := &http.Server{
-		Addr:    c.cfg.metricsBindAddress,
-		Handler: mux,
+		Addr:              c.cfg.metricsBindAddress,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
 		<-ctx.Done()
-		_ = server.Shutdown(context.Background())
+		c.ready.Store(false)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			log.Printf("metrics server shutdown failed: %v", err)
+		}
 	}()
 
 	log.Printf("metrics server listening on %s", c.cfg.metricsBindAddress)
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		c.ready.Store(false)
+		c.recordError("http_server_failed")
 		log.Printf("metrics server failed: %v", err)
 	}
 }

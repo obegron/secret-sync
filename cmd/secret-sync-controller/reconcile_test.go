@@ -38,6 +38,21 @@ func TestParseTargets(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "invalid namespace",
+			input:   `[{"kind":"cluster","namespace":"Not_A_Namespace"}]`,
+			wantErr: true,
+		},
+		{
+			name:    "unknown field",
+			input:   `[{"kind":"cluster","namespace":"ns1","namesapce":"typo"}]`,
+			wantErr: true,
+		},
+		{
+			name:    "trailing JSON",
+			input:   `[{"kind":"cluster","namespace":"ns1"}] {}`,
+			wantErr: true,
+		},
+		{
 			name:  "duplicate targets deduped",
 			input: `[{"kind":"cluster","namespace":"ns1"},{"kind":"cluster","namespace":"ns1"}]`,
 			want: []syncTarget{
@@ -149,6 +164,11 @@ func TestReconcileIntoNamespaceCreatesAndUpdates(t *testing.T) {
 	if created.Annotations[annSourceRef] != "source-ns/source-secret" {
 		t.Fatalf("created source ref = %q", created.Annotations[annSourceRef])
 	}
+	created.Labels = map[string]string{"kept-label": "yes"}
+	created.Annotations["example.com/kept"] = "yes"
+	if _, err := client.CoreV1().Secrets("target-ns").Update(ctx, created, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("Update(custom metadata) error = %v", err)
+	}
 
 	src.Data["key"] = []byte("value-2")
 	checksum2, err := secretChecksum(src)
@@ -170,6 +190,9 @@ func TestReconcileIntoNamespaceCreatesAndUpdates(t *testing.T) {
 	if updated.Annotations[annChecksum] != checksum2 {
 		t.Fatalf("updated checksum = %q, want %q", updated.Annotations[annChecksum], checksum2)
 	}
+	if updated.Labels["kept-label"] != "yes" || updated.Annotations["example.com/kept"] != "yes" {
+		t.Fatalf("updated secret did not preserve target metadata: labels=%v annotations=%v", updated.Labels, updated.Annotations)
+	}
 }
 
 func TestReconcileIntoNamespaceImmutableRecreates(t *testing.T) {
@@ -180,10 +203,12 @@ func TestReconcileIntoNamespaceImmutableRecreates(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: "target-ns",
 				Name:      "target-secret",
+				Labels:    map[string]string{"kept-label": "yes"},
 				Annotations: map[string]string{
-					annManagedBy: controllerName,
-					annSourceRef: "source-ns/source-secret",
-					annChecksum:  "old-checksum",
+					annManagedBy:       controllerName,
+					annSourceRef:       "source-ns/source-secret",
+					annChecksum:        "old-checksum",
+					"example.com/kept": "yes",
 				},
 			},
 			Type:      corev1.SecretTypeOpaque,
@@ -216,6 +241,49 @@ func TestReconcileIntoNamespaceImmutableRecreates(t *testing.T) {
 	}
 	if got.Annotations[annChecksum] != checksum {
 		t.Fatalf("recreated checksum = %q, want %q", got.Annotations[annChecksum], checksum)
+	}
+	if got.Labels["kept-label"] != "yes" || got.Annotations["example.com/kept"] != "yes" {
+		t.Fatalf("recreated secret did not preserve target metadata: labels=%v annotations=%v", got.Labels, got.Annotations)
+	}
+}
+
+func TestReconcileIntoNamespaceRepairsTargetDataDrift(t *testing.T) {
+	src := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "source-ns", Name: "source-secret"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"key": []byte("expected")},
+	}
+	checksum, err := secretChecksum(src)
+	if err != nil {
+		t.Fatalf("secretChecksum() error = %v", err)
+	}
+	client := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "target-ns"}},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "target-ns",
+				Name:      "target-secret",
+				Annotations: map[string]string{
+					annManagedBy: controllerName,
+					annSourceRef: "source-ns/source-secret",
+					annChecksum:  checksum,
+				},
+			},
+			Type: corev1.SecretTypeOpaque,
+			Data: map[string][]byte{"key": []byte("tampered")},
+		},
+	)
+	controller := &controller{hostClient: fake.NewSimpleClientset()}
+
+	if err := controller.reconcileIntoNamespace(context.Background(), client, src, "target-ns", "target-secret", "cluster/target-ns/target-secret", checksum); err != nil {
+		t.Fatalf("reconcileIntoNamespace() error = %v", err)
+	}
+	got, err := client.CoreV1().Secrets("target-ns").Get(context.Background(), "target-secret", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if value := string(got.Data["key"]); value != "expected" {
+		t.Fatalf("target value = %q, want expected", value)
 	}
 }
 

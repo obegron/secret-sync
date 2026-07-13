@@ -1,9 +1,10 @@
 # secret-sync-controller
 
-Secret sync controller with two explicit runtime modes:
+Secret sync controller with three explicit runtime modes:
 
 - `push`: host-cluster source -> host-cluster target namespaces
 - `pull`: host-cluster source -> local namespace in the cluster where the agent runs (vcluster pattern)
+- `source`: expose selected source Secrets and an optional kubeconfig through authenticated HTTP endpoints
 
 ## Source Secret contract
 
@@ -32,7 +33,8 @@ Optional annotation:
 
 ## Runtime configuration
 
-- `SYNC_MODE` (`push` or `pull`, default `push`)
+- `SYNC_MODE` (`push`, `pull`, or `source`; default `push`)
+- `SOURCE_PROVIDER` (`kubernetes` or `bridge`; default `kubernetes`, with `bridge` used by pull mode)
 - `HOST_KUBECONFIG` (optional)
 - `POD_NAMESPACE` (set by Downward API in manifests/chart)
 - `SOURCE_NAMESPACE`
@@ -45,6 +47,11 @@ Optional annotation:
 - `ALLOWED_SYNC_TARGETS` (optional JSON array allowlist; applies to push targets and pull targets)
 - `METRICS_BIND_ADDRESS` (default `:8080`; serves `/healthz`, `/readyz`, `/version`, `/status`, `/metrics`)
 - `LOG_VERBOSE` (default `false`; opt-in troubleshooting logs for skipped secrets, invalid annotations, blocked targets, policy fallback, and unchanged syncs)
+- `LOG_RECONCILE_ACTIONS` (default `false`; logs successful create, update, recreate, and delete actions)
+- `BRIDGE_BASE_URL`, `BRIDGE_TOKEN_FILE`, `BRIDGE_CA_FILE`, `BRIDGE_POLL_INTERVAL` (bridge-backed pull configuration)
+- `BRIDGE_TRUST_ISSUERS`, `BRIDGE_ALLOWED_SUBJECTS` (OIDC trust configuration for protected source endpoints)
+- `OIDC_PROXY_ENABLED`, `OIDC_PROXY_BASE_URL` (optional Kubernetes OIDC discovery/JWKS proxy)
+- `KUBECONFIG_SECRET_NAME`, `KUBECONFIG_SECRET_KEY` (optional protected kubeconfig endpoint in source mode)
 
 ## Sync behavior
 
@@ -60,10 +67,11 @@ Optional annotation:
 ## Runtime modes
 
 - `push`: watches source Secrets and syncs to `kind=cluster` targets only
+- Kubernetes-backed push and pull reconciliation uses a rate-limited workqueue, so transient failures are retried
 - `pull`: watches source Secrets and mirrors into local-cluster target namespaces
-  - pull reconcile/delete is processed via a rate-limited queue and transient failures are retried
   - if `secret-sync-targets` annotation is set on source Secret, pull mode uses those `kind=cluster` target namespaces in the local cluster
   - `TARGET_NAMESPACE` remains the fallback when annotation is not set
+- `source`: serves enabled Secrets from `SOURCE_NAMESPACE` at `GET /bridge/v1/secrets` and can serve a configured kubeconfig at `GET /vcluster/v1/kubeconfig`
 
 ## Security modes
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -132,7 +133,7 @@ func (a *app) init() error {
 		if host == "" || port == "" {
 			return errors.New("KUBERNETES_API_SERVER or KUBERNETES_SERVICE_HOST/KUBERNETES_SERVICE_PORT must be set")
 		}
-		a.cfg.KubernetesAPIServer = "https://" + host + ":" + port
+		a.cfg.KubernetesAPIServer = "https://" + net.JoinHostPort(host, port)
 	}
 
 	client, err := auth.NewBearerTokenFileClient(a.cfg.TokenPath, a.cfg.CAPath, 10*time.Second)

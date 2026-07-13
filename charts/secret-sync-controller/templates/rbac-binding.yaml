@@ -4,7 +4,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "secret-sync-controller.fullname" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ include "secret-sync-controller.rbacNamespace" . }}
 subjects:
   - kind: ServiceAccount
     name: {{ include "secret-sync-controller.serviceAccountName" . }}

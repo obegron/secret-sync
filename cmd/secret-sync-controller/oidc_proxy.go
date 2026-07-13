@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -61,7 +62,11 @@ func (c *controller) oidcProxyBaseURL(r *http.Request) string {
 }
 
 func (c *controller) fetchLocalOIDCPath(ctx context.Context, path string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(localKubernetesAPIBase(), "/")+path, nil)
+	baseURL := localKubernetesAPIBase()
+	if baseURL == "" {
+		return nil, fmt.Errorf("KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT are required for the OIDC proxy")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(baseURL, "/")+path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -90,5 +95,5 @@ func localKubernetesAPIBase() string {
 	if host == "" || port == "" {
 		return ""
 	}
-	return "https://" + host + ":" + port
+	return "https://" + net.JoinHostPort(host, port)
 }

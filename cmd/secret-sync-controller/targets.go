@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -17,13 +18,13 @@ type syncTarget struct {
 
 func (t syncTarget) ID() string {
 	if t.Name != "" {
-		return fmt.Sprintf("cluster/%s/%s", t.Namespace, t.Name)
+		return fmt.Sprintf("%s/%s/%s", t.Kind, t.Namespace, t.Name)
 	}
-	return fmt.Sprintf("cluster/%s", t.Namespace)
+	return fmt.Sprintf("%s/%s", t.Kind, t.Namespace)
 }
 
 func (t syncTarget) namespaceID() string {
-	return fmt.Sprintf("cluster/%s", t.Namespace)
+	return fmt.Sprintf("%s/%s", t.Kind, t.Namespace)
 }
 
 func (t syncTarget) targetName(sourceName string) string {
@@ -40,7 +41,15 @@ func parseTargets(raw string) ([]syncTarget, error) {
 	}
 
 	var targets []syncTarget
-	if err := json.Unmarshal([]byte(raw), &targets); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&targets); err != nil {
+		return nil, fmt.Errorf("parse JSON: %w", err)
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("unexpected value after target array")
+		}
 		return nil, fmt.Errorf("parse JSON: %w", err)
 	}
 	if len(targets) == 0 {
@@ -57,6 +66,9 @@ func parseTargets(raw string) ([]syncTarget, error) {
 
 		if t.Namespace == "" {
 			return nil, fmt.Errorf("target[%d]: namespace is required", i)
+		}
+		if errs := validation.IsDNS1123Label(t.Namespace); len(errs) > 0 {
+			return nil, fmt.Errorf("target[%d]: invalid namespace %q: %s", i, t.Namespace, strings.Join(errs, ", "))
 		}
 		switch t.Kind {
 		case targetKindCluster:
