@@ -12,12 +12,34 @@ spec:
     metadata:
       labels:
         app: {{ include "secret-sync-controller.fullname" . }}
+{{- with .Values.podLabels }}
+{{ toYaml . | indent 8 }}
+{{- end }}
+{{- with .Values.podAnnotations }}
+      annotations:
+{{ toYaml . | indent 8 }}
+{{- end }}
     spec:
+{{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+{{ toYaml . | indent 8 }}
+{{- end }}
+{{- with .Values.podSecurityContext }}
+      securityContext:
+{{ toYaml . | indent 8 }}
+{{- end }}
       serviceAccountName: {{ include "secret-sync-controller.serviceAccountName" . }}
       containers:
         - name: controller
           image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+{{- with .Values.securityContext }}
+          securityContext:
+{{ toYaml . | indent 12 }}
+{{- end }}
+          ports:
+            - name: http
+              containerPort: {{ include "secret-sync-controller.httpPort" . }}
           env:
             - name: POD_NAMESPACE
               valueFrom:
@@ -38,7 +60,7 @@ spec:
             - name: HOST_KUBECONFIG
               value: {{ .Values.controller.hostKubeconfig | quote }}
             - name: SOURCE_NAMESPACE
-              value: {{ .Values.controller.sourceNamespace | quote }}
+              value: {{ include "secret-sync-controller.sourceNamespace" . | quote }}
             - name: TARGET_NAMESPACE
               value: {{ .Values.controller.targetNamespace | quote }}
             - name: HOST_API_SERVER
@@ -50,7 +72,9 @@ spec:
             - name: BRIDGE_BASE_URL
               value: {{ .Values.controller.bridgeBaseURL | quote }}
             - name: BRIDGE_TOKEN_FILE
-              value: {{ .Values.controller.bridgeTokenFile | quote }}
+              value: {{ include "secret-sync-controller.bridgeToken" . | empty | not | ternary "/var/run/secrets/secret-sync/token" .Values.controller.bridgeTokenFile | quote }}
+            - name: BRIDGE_AUDIENCE
+              value: {{ .Values.controller.bridgeAudience | quote }}
             - name: BRIDGE_CA_FILE
               value: {{ .Values.controller.bridgeCAFile | quote }}
             - name: BRIDGE_POLL_INTERVAL
@@ -69,6 +93,10 @@ spec:
               value: {{ .Values.controller.pullNamespaceIsolation | quote }}
             - name: ALLOWED_SYNC_TARGETS
               value: {{ .Values.controller.allowedSyncTargets | quote }}
+            - name: RESYNC_INTERVAL
+              value: {{ .Values.controller.resyncInterval | quote }}
+            - name: INSTANCE_ID
+              value: {{ .Values.controller.instanceID | quote }}
             - name: METRICS_BIND_ADDRESS
               value: {{ .Values.controller.metricsBindAddress | quote }}
 {{- with .Values.extraEnv }}
@@ -78,7 +106,7 @@ spec:
           livenessProbe:
             httpGet:
               path: /healthz
-              port: 8080
+              port: http
             initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
@@ -86,7 +114,7 @@ spec:
           readinessProbe:
             httpGet:
               path: /readyz
-              port: 8080
+              port: http
             initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
@@ -94,13 +122,31 @@ spec:
 {{- end }}
           resources:
 {{ toYaml .Values.resources | indent 12 }}
-{{- with .Values.extraVolumeMounts }}
+{{- $bridgeToken := include "secret-sync-controller.bridgeToken" . }}
+{{- if or $bridgeToken .Values.extraVolumeMounts }}
           volumeMounts:
+{{- if $bridgeToken }}
+            - name: bridge-token
+              mountPath: /var/run/secrets/secret-sync
+              readOnly: true
+{{- end }}
+{{- with .Values.extraVolumeMounts }}
 {{ toYaml . | indent 12 }}
 {{- end }}
-{{- with .Values.extraVolumes }}
+{{- end }}
+{{- if or $bridgeToken .Values.extraVolumes }}
       volumes:
+{{- if $bridgeToken }}
+        - name: bridge-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: {{ .Values.controller.bridgeAudience | quote }}
+{{- end }}
+{{- with .Values.extraVolumes }}
 {{ toYaml . | indent 8 }}
+{{- end }}
 {{- end }}
 {{- with .Values.nodeSelector }}
       nodeSelector:

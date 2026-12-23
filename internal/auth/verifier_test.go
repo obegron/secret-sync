@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -9,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,6 +115,79 @@ func TestParseJWKRejectsInvalidRSAExponent(t *testing.T) {
 	}
 }
 
+func TestParseJWK_EC(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
+	point, err := key.PublicKey.Bytes()
+	if err != nil {
+		t.Fatalf("Bytes() error = %v", err)
+	}
+	item := JWK{
+		Kty: "EC",
+		Crv: "P-256",
+		X:   base64.RawURLEncoding.EncodeToString(point[1:33]),
+		Y:   base64.RawURLEncoding.EncodeToString(point[33:]),
+	}
+	parsed, err := ParseJWK(item)
+	if err != nil {
+		t.Fatalf("ParseJWK() error = %v", err)
+	}
+	if !key.PublicKey.Equal(parsed) {
+		t.Fatal("ParseJWK() returned a different key")
+	}
+
+	item.Y = item.X
+	if _, err := ParseJWK(item); err == nil {
+		t.Fatal("ParseJWK() expected error for a point off the curve")
+	}
+	item.Y = base64.RawURLEncoding.EncodeToString(make([]byte, 33))
+	if _, err := ParseJWK(item); err == nil {
+		t.Fatal("ParseJWK() expected error for an oversized coordinate")
+	}
+}
+
+func TestVerifierLimitsRefreshForUnknownKeys(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
+	const issuer = "https://issuer.example.com"
+	var fetches atomic.Int32
+	server := newIPv4TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/openid/v1/jwks" {
+			fetches.Add(1)
+			_ = json.NewEncoder(w).Encode(JWKS{Keys: []JWK{jwkFromRSA("known", &privateKey.PublicKey)}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(OpenIDConfig{Issuer: issuer, JWKSURI: serverURL(t, r) + "/openid/v1/jwks"})
+	}))
+	defer server.Close()
+	verifier, err := NewVerifier([]string{issuer + "=" + server.URL}, nil, "")
+	if err != nil {
+		t.Fatalf("NewVerifier() error = %v", err)
+	}
+
+	authenticate := func(kid string) error {
+		req := httptest.NewRequest(http.MethodGet, "http://bridge.test/", nil)
+		req.Header.Set("Authorization", "Bearer "+signedToken(t, privateKey, kid, issuer, "subject", time.Now().Add(time.Hour)))
+		_, err := verifier.AuthenticateRequest(req)
+		return err
+	}
+	for range 3 {
+		if err := authenticate("unknown"); err == nil {
+			t.Fatal("AuthenticateRequest() expected unknown key error")
+		}
+	}
+	if err := authenticate("known"); err != nil {
+		t.Fatalf("AuthenticateRequest() known key error = %v", err)
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("JWKS fetches = %d, want 1", got)
+	}
+}
+
 func TestVerifierAuthenticateRequest(t *testing.T) {
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -139,7 +215,7 @@ func TestVerifierAuthenticateRequest(t *testing.T) {
 	}))
 	defer server.Close()
 
-	verifier, err := NewVerifier([]string{issuer + "=" + server.URL}, map[string]struct{}{subject: {}})
+	verifier, err := NewVerifier([]string{issuer + "=" + server.URL}, map[string]struct{}{subject: {}}, "")
 	if err != nil {
 		t.Fatalf("NewVerifier() error = %v", err)
 	}
@@ -155,6 +231,31 @@ func TestVerifierAuthenticateRequest(t *testing.T) {
 	if claims.Subject != subject {
 		t.Fatalf("AuthenticateRequest() subject = %q, want %q", claims.Subject, subject)
 	}
+
+	t.Run("audience", func(t *testing.T) {
+		for audience, want := range map[string]bool{"secret-sync": true, "https://kubernetes.default.svc": false} {
+			verifier, err := NewVerifier([]string{issuer + "=" + server.URL}, map[string]struct{}{subject: {}}, "secret-sync")
+			if err != nil {
+				t.Fatalf("NewVerifier() error = %v", err)
+			}
+			token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.RegisteredClaims{
+				Issuer:    issuer,
+				Subject:   subject,
+				Audience:  jwt.ClaimStrings{audience},
+				ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			})
+			token.Header["kid"] = kid
+			tokenString, err := token.SignedString(privateKey)
+			if err != nil {
+				t.Fatalf("SignedString() error = %v", err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://bridge.test/bridge/v1/secrets", nil)
+			req.Header.Set("Authorization", "Bearer "+tokenString)
+			if _, err := verifier.AuthenticateRequest(req); (err == nil) != want {
+				t.Fatalf("audience %q: error = %v, want accepted = %v", audience, err, want)
+			}
+		}
+	})
 
 	t.Run("wrong subject", func(t *testing.T) {
 		badToken := signedToken(t, privateKey, kid, issuer, "system:serviceaccount:other:sa", time.Now().Add(time.Hour))
@@ -221,7 +322,7 @@ func TestVerifierDiscoveryFailures(t *testing.T) {
 		}))
 		defer server.Close()
 
-		verifier, err := NewVerifier([]string{issuer + "=" + server.URL}, nil)
+		verifier, err := NewVerifier([]string{issuer + "=" + server.URL}, nil, "")
 		if err != nil {
 			t.Fatalf("NewVerifier() error = %v", err)
 		}
@@ -248,7 +349,7 @@ func TestVerifierDiscoveryFailures(t *testing.T) {
 		}))
 		defer server.Close()
 
-		verifier, err := NewVerifier([]string{issuer + "=" + server.URL}, nil)
+		verifier, err := NewVerifier([]string{issuer + "=" + server.URL}, nil, "")
 		if err != nil {
 			t.Fatalf("NewVerifier() error = %v", err)
 		}

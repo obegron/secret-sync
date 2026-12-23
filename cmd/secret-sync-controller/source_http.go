@@ -19,7 +19,7 @@ func (c *controller) handleBridgeList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	secrets, err := c.hostClient.CoreV1().Secrets(c.cfg.sourceNamespace).List(r.Context(), metav1.ListOptions{})
+	secrets, err := c.hostClient.CoreV1().Secrets(c.cfg.sourceNamespace).List(r.Context(), metav1.ListOptions{LabelSelector: syncEnabledSelector})
 	if err != nil {
 		http.Error(w, err.Error()+"\n", http.StatusBadGateway)
 		return
@@ -28,8 +28,7 @@ func (c *controller) handleBridgeList(w http.ResponseWriter, r *http.Request) {
 	payload := bridgeSecretList{Items: make([]bridgeSecret, 0, len(secrets.Items))}
 	for i := range secrets.Items {
 		secret := &secrets.Items[i]
-		if secret.Labels[labelSyncEnabled] != "true" {
-			c.logVerbosef("skip bridge source secret=%s/%s: %s is %q", secret.Namespace, secret.Name, labelSyncEnabled, secret.Labels[labelSyncEnabled])
+		if !syncEnabled(secret) {
 			continue
 		}
 		payload.Items = append(payload.Items, bridgeSecretFromCore(secret))

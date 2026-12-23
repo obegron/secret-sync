@@ -57,26 +57,19 @@ func bridgeSecretFromCore(secret *corev1.Secret) bridgeSecret {
 }
 
 func (c *controller) runPullBridge(ctx context.Context) {
-	known := map[string]*corev1.Secret{}
+	tracker := newSourceTracker()
+	adopted := false
 	for {
 		start := time.Now()
-		next, err := c.syncBridgePull(ctx, known)
-		if next != nil {
-			// A completed fetch means the bridge dependency is reachable even when
-			// an individual Secret has a reconciliation error.
-			c.ready.Store(true)
+		if !adopted {
+			// Nothing is deleted before the next successful fetch, which
+			// provides the complete list of sources.
+			_, adopted = c.adoptCopiesOnce(ctx, c.localClient, tracker)
 		}
-		if err != nil {
-			c.metrics.reconcileErrors.Add(1)
-			c.metrics.bridgePollErrors.Add(1)
-			c.recordError("bridge_poll_failed")
-			c.logVerbosef("bridge poll failed baseURL=%s: %v", c.cfg.bridgeBaseURL, err)
+		if err := c.syncBridgePull(ctx, tracker); err != nil {
 			log.Printf("bridge pull sync failed: %v", err)
 		} else {
-			known = next
-			c.metrics.bridgePollSuccess.Add(1)
 			c.recordSuccess(time.Since(start))
-			c.logVerbosef("bridge poll succeeded baseURL=%s secrets=%d", c.cfg.bridgeBaseURL, len(next))
 		}
 
 		select {
@@ -87,36 +80,40 @@ func (c *controller) runPullBridge(ctx context.Context) {
 	}
 }
 
-func (c *controller) syncBridgePull(ctx context.Context, previous map[string]*corev1.Secret) (map[string]*corev1.Secret, error) {
+// syncBridgePull runs one poll. Sources that fail stay in the tracker, so both
+// their updates and their deletes are retried on the next poll.
+func (c *controller) syncBridgePull(ctx context.Context, tracker *sourceTracker) error {
 	secrets, err := c.fetchBridgeSecrets(ctx)
 	if err != nil {
-		return nil, err
+		c.metrics.bridgePollErrors.Add(1)
+		c.recordError("bridge_poll_failed")
+		return err
 	}
+	// A completed fetch means the bridge dependency is reachable even when an
+	// individual Secret has a reconciliation error.
+	c.metrics.bridgePollSuccess.Add(1)
+	c.ready.Store(true)
+	c.logVerbosef("bridge poll succeeded baseURL=%s secrets=%d", c.cfg.bridgeBaseURL, len(secrets))
 
-	current := make(map[string]*corev1.Secret, len(secrets))
-	var errs []string
+	s := c.pullSync()
+	current := make(map[string]struct{}, len(secrets))
+	var errs []error
 	for _, src := range secrets {
-		key := fmt.Sprintf("%s/%s", src.Namespace, src.Name)
-		current[key] = src.DeepCopy()
-		if reconcileErr := c.reconcilePull(ctx, src); reconcileErr != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", key, reconcileErr))
+		key := sourceKey(src)
+		current[key] = struct{}{}
+		if err := c.syncSource(ctx, s, tracker, key, src); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", key, err))
 		}
 	}
-
-	for key, prev := range previous {
+	for _, key := range tracker.keys() {
 		if _, ok := current[key]; ok {
 			continue
 		}
-		if deleteErr := c.handleDeletePull(ctx, prev); deleteErr != nil {
-			errs = append(errs, fmt.Sprintf("%s delete: %v", key, deleteErr))
+		if err := c.syncSource(ctx, s, tracker, key, nil); err != nil {
+			errs = append(errs, fmt.Errorf("%s delete: %w", key, err))
 		}
 	}
-
-	if len(errs) > 0 {
-		return current, errors.New(strings.Join(errs, "; "))
-	}
-
-	return current, nil
+	return joinErrors(errs)
 }
 
 func (c *controller) fetchBridgeSecrets(ctx context.Context) ([]*corev1.Secret, error) {
@@ -136,7 +133,11 @@ func (c *controller) fetchBridgeSecrets(ctx context.Context) ([]*corev1.Secret, 
 
 	var payload bridgeSecretList
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode bridge response: %w", err)
+	}
+	if payload.Items == nil {
+		// An unrelated JSON response must not look like "every source is gone".
+		return nil, errors.New("bridge response has no items list")
 	}
 	result := make([]*corev1.Secret, 0, len(payload.Items))
 	for _, item := range payload.Items {

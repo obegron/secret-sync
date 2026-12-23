@@ -7,98 +7,78 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 )
 
-type queueAction string
+// syncEnabledSelector keeps Secrets that did not opt in out of the cache.
+const syncEnabledSelector = labelSyncEnabled + "=true"
 
-const (
-	queueActionReconcile queueAction = "reconcile"
-	queueActionDelete    queueAction = "delete"
-)
-
-type queueItem struct {
-	action    queueAction
-	namespace string
-	name      string
-	secret    *corev1.Secret
-}
-
-type secretHandler func(context.Context, *corev1.Secret) error
-
-func (c *controller) runKubernetesSecretSync(
-	ctx context.Context,
-	client kubernetes.Interface,
-	namespace string,
-	queueName string,
-	mode string,
-	reconcile secretHandler,
-	handleDelete secretHandler,
-) {
+func (c *controller) runKubernetesSecretSync(ctx context.Context, client kubernetes.Interface, namespace string, s sourceSync) {
 	factory := informers.NewSharedInformerFactoryWithOptions(
 		client,
-		0,
+		c.cfg.resyncInterval,
 		informers.WithNamespace(namespace),
+		informers.WithTweakListOptions(func(options *metav1.ListOptions) {
+			options.LabelSelector = syncEnabledSelector
+		}),
 	)
 	secretInformer := factory.Core().V1().Secrets().Informer()
+	// The queue holds only keys, so work for one Secret never runs in parallel
+	// and a delete cannot race with a recreate.
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
-		workqueue.DefaultTypedControllerRateLimiter[queueItem](),
-		workqueue.TypedRateLimitingQueueConfig[queueItem]{Name: queueName},
+		workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.TypedRateLimitingQueueConfig[string]{Name: s.mode + "-secrets"},
 	)
 	defer queue.ShutDown()
 
-	_, _ = secretInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	tracker := newSourceTracker()
+	enqueue := func(secret *corev1.Secret) {
+		tracker.observe(secret, s.targets)
+		queue.Add(sourceKey(secret))
+	}
+	if _, err := secretInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			if secret, ok := obj.(*corev1.Secret); ok {
-				enqueueReconcile(queue, secret)
+				enqueue(secret)
 			}
 		},
 		UpdateFunc: func(_, newObj any) {
 			if secret, ok := newObj.(*corev1.Secret); ok {
-				enqueueReconcile(queue, secret)
+				enqueue(secret)
 			}
 		},
 		DeleteFunc: func(obj any) {
 			if secret := deletedSecret(obj); secret != nil {
-				enqueueDelete(queue, secret)
+				enqueue(secret)
 			}
 		},
-	})
+	}); err != nil {
+		log.Printf("%s register secret event handler: %v", s.mode, err)
+		return
+	}
 
 	factory.Start(ctx.Done())
 	if !cache.WaitForCacheSync(ctx.Done(), secretInformer.HasSynced) {
 		if ctx.Err() == nil {
-			log.Printf("%s secret cache sync failed", mode)
+			log.Printf("%s secret cache sync failed", s.mode)
 		}
 		return
 	}
 
 	for range 2 {
-		go c.runSecretWorker(ctx, queue, secretInformer.GetIndexer(), mode, reconcile, handleDelete)
+		go func() {
+			for c.processNextSecretItem(ctx, queue, secretInformer.GetIndexer(), tracker, s) {
+			}
+		}()
 	}
 	c.ready.Store(true)
+	c.adoptInBackground(ctx, s.targetClient, tracker, queue.Add)
 
 	<-ctx.Done()
-}
-
-func enqueueReconcile(queue workqueue.TypedRateLimitingInterface[queueItem], secret *corev1.Secret) {
-	queue.Add(queueItem{
-		action:    queueActionReconcile,
-		namespace: secret.Namespace,
-		name:      secret.Name,
-	})
-}
-
-func enqueueDelete(queue workqueue.TypedRateLimitingInterface[queueItem], secret *corev1.Secret) {
-	queue.Add(queueItem{
-		action:    queueActionDelete,
-		namespace: secret.Namespace,
-		name:      secret.Name,
-		secret:    secret.DeepCopy(),
-	})
 }
 
 func deletedSecret(obj any) *corev1.Secret {
@@ -113,91 +93,50 @@ func deletedSecret(obj any) *corev1.Secret {
 	return secret
 }
 
-func (c *controller) runSecretWorker(
-	ctx context.Context,
-	queue workqueue.TypedRateLimitingInterface[queueItem],
-	indexer cache.Indexer,
-	mode string,
-	reconcile secretHandler,
-	handleDelete secretHandler,
-) {
-	for c.processNextSecretItem(ctx, queue, indexer, mode, reconcile, handleDelete) {
-	}
-}
-
 func (c *controller) processNextSecretItem(
 	ctx context.Context,
-	queue workqueue.TypedRateLimitingInterface[queueItem],
+	queue workqueue.TypedRateLimitingInterface[string],
 	indexer cache.Indexer,
-	mode string,
-	reconcile secretHandler,
-	handleDelete secretHandler,
+	tracker *sourceTracker,
+	s sourceSync,
 ) bool {
-	item, shutdown := queue.Get()
+	key, shutdown := queue.Get()
 	if shutdown {
 		return false
 	}
-	defer queue.Done(item)
+	defer queue.Done(key)
 
 	start := time.Now()
-	var err error
-	key := fmt.Sprintf("%s/%s", item.namespace, item.name)
-	switch item.action {
-	case queueActionReconcile:
-		obj, exists, getErr := indexer.GetByKey(key)
-		if getErr != nil {
-			err = fmt.Errorf("index lookup %s: %w", key, getErr)
-			break
-		}
-		if !exists {
-			queue.Forget(item)
-			return true
-		}
-		secret, ok := obj.(*corev1.Secret)
-		if !ok {
-			queue.Forget(item)
-			log.Printf("ignoring index object for %s with unexpected type %T", key, obj)
-			return true
-		}
-		err = reconcile(ctx, secret)
-	case queueActionDelete:
-		if item.secret == nil {
-			queue.Forget(item)
-			return true
-		}
-		_, exists, getErr := indexer.GetByKey(key)
-		if getErr != nil {
-			err = fmt.Errorf("index lookup %s: %w", key, getErr)
-			break
-		}
-		if exists {
-			// The Secret was recreated after this delete event. A stale delete
-			// must not remove the newly reconciled target.
-			queue.Forget(item)
-			return true
-		}
-		err = handleDelete(ctx, item.secret)
-	default:
-		queue.Forget(item)
-		log.Printf("ignoring queue item with unknown action %q", item.action)
-		return true
+	current, err := indexedSecret(indexer, key)
+	if err == nil {
+		err = c.syncSource(ctx, s, tracker, key, current)
 	}
-
 	if err != nil {
-		if item.action == queueActionDelete {
-			c.metrics.deleteErrors.Add(1)
-			c.recordError(mode + "_delete_failed")
-			log.Printf("%s delete %s failed: %v", mode, key, err)
+		log.Printf("%s sync %s failed: %v", s.mode, key, err)
+		if isPermanent(err) {
+			queue.Forget(key)
 		} else {
-			c.metrics.reconcileErrors.Add(1)
-			c.recordError(mode + "_reconcile_failed")
-			log.Printf("%s reconcile %s failed: %v", mode, key, err)
+			queue.AddRateLimited(key)
 		}
-		queue.AddRateLimited(item)
 		return true
 	}
 
-	queue.Forget(item)
+	queue.Forget(key)
 	c.recordSuccess(time.Since(start))
 	return true
+}
+
+func indexedSecret(indexer cache.Indexer, key string) (*corev1.Secret, error) {
+	obj, exists, err := indexer.GetByKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("index lookup %s: %w", key, err)
+	}
+	if !exists {
+		return nil, nil
+	}
+	secret, ok := obj.(*corev1.Secret)
+	if !ok {
+		return nil, permanentError{fmt.Errorf("unexpected index object type %T for %s", obj, key)}
+	}
+	return secret, nil
 }

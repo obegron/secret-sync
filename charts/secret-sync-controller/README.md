@@ -14,7 +14,7 @@ Example values override:
 ```yaml
 image:
   repository: docker.io/obegron/secret-sync-controller
-  tag: "0.4.1" # optional; defaults to chart appVersion
+  tag: "" # defaults to chart appVersion
 
 controller:
   syncMode: push
@@ -43,8 +43,17 @@ helm template secret-sync-controller \
 RBAC behavior:
 
 - default: renders `ClusterRole` + `ClusterRoleBinding`
+- `rbac.namespaced=true` without `controller.sourceNamespace` reads from the release namespace
 - source mode renders `Role` + `RoleBinding` in `controller.sourceNamespace` (or the release namespace when unset)
 - set `rbac.namespaced=true` to force namespaced RBAC for host-side push deployments that only need to read source secrets in their own namespace
+
+Multiple releases:
+
+- resource names do not include the release name, so set `fullnameOverride` to install more than one release in a cluster
+
+Security context:
+
+- the defaults satisfy the `restricted` Pod Security Standard; override `podSecurityContext` and `securityContext` if your platform assigns its own
 
 Kubeconfig endpoint:
 
@@ -55,3 +64,4 @@ Kubeconfig endpoint:
 - protect it with:
   - `controller.bridgeTrustIssuers`
   - `controller.bridgeAllowedSubjects`
+  - optionally `controller.bridgeAudience`, so tokens issued for other services are rejected; in bridge-backed pull mode the same value makes the chart mount a matching token

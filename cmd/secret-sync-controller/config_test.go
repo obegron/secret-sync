@@ -42,6 +42,64 @@ func TestLoadRuntimeConfigValidation(t *testing.T) {
 			},
 			wantError: "invalid SOURCE_NAMESPACE",
 		},
+		{
+			name: "negative resync interval",
+			configure: func(t *testing.T) {
+				t.Setenv("RESYNC_INTERVAL", "-1s")
+			},
+			wantError: "RESYNC_INTERVAL must not be negative",
+		},
+		{
+			name: "bridge provider in push mode",
+			configure: func(t *testing.T) {
+				t.Setenv("SOURCE_PROVIDER", sourceProviderBridge)
+			},
+			wantError: "only supported when SYNC_MODE=pull",
+		},
+		{
+			name: "source mode defaults to pod namespace",
+			configure: func(t *testing.T) {
+				t.Setenv("SYNC_MODE", modeSource)
+				t.Setenv("POD_NAMESPACE", "app")
+			},
+		},
+		{
+			name: "source mode requires allowed subjects",
+			configure: func(t *testing.T) {
+				t.Setenv("SYNC_MODE", modeSource)
+				t.Setenv("SOURCE_NAMESPACE", "app")
+				t.Setenv("BRIDGE_TRUST_ISSUERS", "https://issuer.example.com")
+			},
+			wantError: "requires BRIDGE_ALLOWED_SUBJECTS",
+		},
+		{
+			name: "source mode can allow all subjects explicitly",
+			configure: func(t *testing.T) {
+				t.Setenv("SYNC_MODE", modeSource)
+				t.Setenv("SOURCE_NAMESPACE", "app")
+				t.Setenv("BRIDGE_TRUST_ISSUERS", "https://issuer.example.com")
+				t.Setenv("BRIDGE_ALLOWED_SUBJECTS", "*")
+			},
+		},
+		{
+			name: "same-named namespaces in same-cluster pull",
+			configure: func(t *testing.T) {
+				t.Setenv("SYNC_MODE", modePull)
+				t.Setenv("SOURCE_NAMESPACE", "app")
+				t.Setenv("TARGET_NAMESPACE", "app")
+			},
+			wantError: "cannot be the same",
+		},
+		{
+			name: "same-named namespaces in bridge pull",
+			configure: func(t *testing.T) {
+				t.Setenv("SYNC_MODE", modePull)
+				t.Setenv("SOURCE_PROVIDER", sourceProviderBridge)
+				t.Setenv("BRIDGE_BASE_URL", "http://bridge.example.com")
+				t.Setenv("SOURCE_NAMESPACE", "app")
+				t.Setenv("TARGET_NAMESPACE", "app")
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -77,6 +135,12 @@ func setBaseRuntimeEnv(t *testing.T) {
 		"ALLOWED_SYNC_TARGETS":     "",
 		"DEFAULT_DELETE_POLICY":    "delete",
 		"BRIDGE_POLL_INTERVAL":     "15s",
+		"BRIDGE_BASE_URL":          "",
+		"BRIDGE_TRUST_ISSUERS":     "",
+		"BRIDGE_ALLOWED_SUBJECTS":  "",
+		"RESYNC_INTERVAL":          "",
+		"HOST_KUBECONFIG":          "",
+		"HOST_API_SERVER":          "",
 		"LOG_RECONCILE_ACTIONS":    "false",
 		"LOG_VERBOSE":              "false",
 		"OIDC_PROXY_ENABLED":       "false",

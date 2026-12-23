@@ -1,6 +1,7 @@
 # Build artifacts
 resume
 /secret-sync-controller
+/oidc-helper
 *.exe
 *.exe~
 *.dll

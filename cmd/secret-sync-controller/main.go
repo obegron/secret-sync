@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os/signal"
@@ -33,6 +33,10 @@ const (
 	annManagedBy = "obegron.github.io/managed-by"
 	annSourceRef = "obegron.github.io/source"
 	annChecksum  = "obegron.github.io/checksum"
+	annTargetRef = "obegron.github.io/target"
+
+	// labelInstance marks copies with the installation that made them.
+	labelInstance = "obegron.github.io/secret-sync-instance"
 
 	targetKindCluster = "cluster"
 
@@ -53,7 +57,10 @@ type controller struct {
 	ready            atomic.Bool
 	metrics          metricsState
 	bridgeVerifier   *auth.Verifier
+	instanceID       string
+	warnings         warningLimiter
 	bridgeHTTPClient *http.Client
+	oidcProxyClient  *http.Client
 }
 
 func main() {
@@ -64,31 +71,9 @@ func main() {
 		log.Fatal(err)
 	}
 
-	var hostRest *rest.Config
-	switch {
-	case cfg.syncMode == modePull && cfg.sourceProvider == sourceProviderKubernetes:
-		hostRest, err = loadHostPullConfig(cfg.hostKubeconfig, cfg.hostAPIServer, cfg.hostTokenFile, cfg.hostCAFile)
-	default:
-		hostRest, err = loadConfig(cfg.hostKubeconfig)
-	}
+	hostClient, localClient, err := buildClients(cfg)
 	if err != nil {
-		log.Fatalf("load host config: %v", err)
-	}
-
-	hostClient, err := kubernetes.NewForConfig(hostRest)
-	if err != nil {
-		log.Fatalf("build host client: %v", err)
-	}
-	var localClient kubernetes.Interface
-	if cfg.syncMode != modeSource {
-		localRest, localErr := rest.InClusterConfig()
-		if localErr != nil {
-			log.Fatalf("build local in-cluster config: %v", localErr)
-		}
-		localClient, err = kubernetes.NewForConfig(localRest)
-		if err != nil {
-			log.Fatalf("build local client: %v", err)
-		}
+		log.Fatal(err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -102,7 +87,7 @@ func main() {
 		startedAt:        time.Now(),
 	}
 	if cfg.syncMode == modeSource && len(cfg.bridgeTrustIssuers) > 0 {
-		c.bridgeVerifier, err = auth.NewVerifier(cfg.bridgeTrustIssuers, cfg.bridgeAllowedSubjects)
+		c.bridgeVerifier, err = auth.NewVerifier(cfg.bridgeTrustIssuers, cfg.bridgeAllowedSubjects, cfg.bridgeAudience)
 		if err != nil {
 			log.Fatalf("build bridge verifier: %v", err)
 		}
@@ -113,8 +98,72 @@ func main() {
 			log.Fatalf("build bridge client: %v", err)
 		}
 	}
-	go c.serveHTTP(ctx)
+	if cfg.oidcProxyEnabled {
+		c.oidcProxyClient, err = newOIDCProxyClient()
+		if err != nil {
+			log.Fatalf("build OIDC proxy client: %v", err)
+		}
+	}
+	if cfg.syncMode != modeSource {
+		c.instanceID, err = resolveInstanceID(cfg, serviceAccountTokenFile)
+		if err != nil {
+			log.Printf("warning: copies orphaned while the controller is down will not be cleaned up; set INSTANCE_ID to a unique value: %v", err)
+		}
+	}
+	if c.bridgeVerifier != nil && cfg.bridgeAudience == "" {
+		log.Printf("warning: BRIDGE_AUDIENCE is not set; tokens issued for other services are accepted")
+	}
+	if cfg.syncMode == modeSource && c.bridgeVerifier == nil {
+		log.Printf("warning: BRIDGE_TRUST_ISSUERS is not set; all source requests will be rejected")
+	}
+	log.Printf("config mode=%s sourceProvider=%s sourceNamespace=%q targetNamespace=%q deletePolicy=%s resyncInterval=%s allowedTargets=%d",
+		cfg.syncMode, cfg.sourceProvider, cfg.sourceNamespace, cfg.targetNamespace, cfg.defaultDeletePolicy, cfg.resyncInterval, len(allowedTargetIDs))
+
+	httpDone := make(chan error, 1)
+	go func() {
+		err := c.serveHTTP(ctx)
+		stop() // without probes and endpoints there is no point in running on
+		httpDone <- err
+	}()
 	c.run(ctx)
+	stop()
+	if err := <-httpDone; err != nil {
+		log.Fatalf("http server failed: %v", err)
+	}
+}
+
+// buildClients returns the host client and, except in source mode, the client
+// for the cluster the controller runs in.
+func buildClients(cfg runtimeConfig) (host, local kubernetes.Interface, err error) {
+	var hostRest *rest.Config
+	switch {
+	case cfg.hostKubeconfig != "":
+		hostRest, err = loadConfig(cfg.hostKubeconfig)
+	case cfg.syncMode == modePull && cfg.sourceProvider == sourceProviderKubernetes && cfg.hostAPIServer != "":
+		hostRest, err = loadHostPullConfig(cfg.hostAPIServer, cfg.hostTokenFile, cfg.hostCAFile)
+	default:
+		hostRest, err = loadConfig(cfg.localKubeconfig)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("load host config: %w", err)
+	}
+	host, err = kubernetes.NewForConfig(hostRest)
+	if err != nil {
+		return nil, nil, fmt.Errorf("build host client: %w", err)
+	}
+	if cfg.syncMode == modeSource {
+		return host, nil, nil
+	}
+
+	localRest, err := loadConfig(cfg.localKubeconfig)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load local config: %w", err)
+	}
+	local, err = kubernetes.NewForConfig(localRest)
+	if err != nil {
+		return nil, nil, fmt.Errorf("build local client: %w", err)
+	}
+	return host, local, nil
 }
 
 func (c *controller) run(ctx context.Context) {
@@ -138,39 +187,47 @@ func (c *controller) runSource(ctx context.Context) {
 	<-ctx.Done()
 }
 
-func (c *controller) serveHTTP(ctx context.Context) {
+func (c *controller) httpHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", c.handleHealthz)
-	mux.HandleFunc("/readyz", c.handleReadyz)
-	mux.HandleFunc("/version", c.handleVersion)
-	mux.HandleFunc("/status", c.handleStatus)
-	mux.HandleFunc("/metrics", c.handleMetrics)
-	mux.HandleFunc("/bridge/v1/secrets", c.handleBridgeList)
-	mux.HandleFunc("/vcluster/v1/kubeconfig", c.handleVClusterKubeconfig)
-	mux.HandleFunc("/.well-known/openid-configuration", c.handleOIDCConfigProxy)
-	mux.HandleFunc("/openid/v1/jwks", c.handleJWKSProxy)
+	mux.HandleFunc("GET /healthz", c.handleHealthz)
+	mux.HandleFunc("GET /readyz", c.handleReadyz)
+	mux.HandleFunc("GET /version", c.handleVersion)
+	mux.HandleFunc("GET /status", c.handleStatus)
+	mux.HandleFunc("GET /metrics", c.handleMetrics)
+	mux.HandleFunc("GET /bridge/v1/secrets", c.handleBridgeList)
+	mux.HandleFunc("GET /vcluster/v1/kubeconfig", c.handleVClusterKubeconfig)
+	mux.HandleFunc("GET /.well-known/openid-configuration", c.handleOIDCConfigProxy)
+	mux.HandleFunc("GET /openid/v1/jwks", c.handleJWKSProxy)
+	return mux
+}
 
+// serveHTTP blocks until ctx is done and in-flight requests have finished, or
+// until the server fails.
+func (c *controller) serveHTTP(ctx context.Context) error {
 	server := &http.Server{
 		Addr:              c.cfg.metricsBindAddress,
-		Handler:           mux,
+		Handler:           c.httpHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
-	go func() {
-		<-ctx.Done()
-		c.ready.Store(false)
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			log.Printf("metrics server shutdown failed: %v", err)
-		}
-	}()
+	failed := make(chan error, 1)
+	go func() { failed <- server.ListenAndServe() }()
+	log.Printf("http server listening on %s", c.cfg.metricsBindAddress)
 
-	log.Printf("metrics server listening on %s", c.cfg.metricsBindAddress)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	select {
+	case err := <-failed:
 		c.ready.Store(false)
-		c.recordError("http_server_failed")
-		log.Printf("metrics server failed: %v", err)
+		return err
+	case <-ctx.Done():
 	}
+
+	c.ready.Store(false)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("http server shutdown failed: %v", err)
+	}
+	return nil
 }

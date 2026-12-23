@@ -21,6 +21,7 @@ type runtimeConfig struct {
 	kubeconfigSecretName   string
 	kubeconfigSecretKey    string
 	hostKubeconfig         string
+	localKubeconfig        string
 	hostAPIServer          string
 	hostTokenFile          string
 	hostCAFile             string
@@ -29,6 +30,7 @@ type runtimeConfig struct {
 	targetNamespace        string
 	defaultDeletePolicy    string
 	metricsBindAddress     string
+	resyncInterval         time.Duration
 	pullNamespaceIsolation bool
 	bridgeBaseURL          string
 	bridgeTokenFile        string
@@ -36,8 +38,19 @@ type runtimeConfig struct {
 	bridgePollInterval     time.Duration
 	bridgeTrustIssuers     []string
 	bridgeAllowedSubjects  map[string]struct{}
+	bridgeAudience         string
+	instanceID             string
 	oidcProxyEnabled       bool
 	oidcProxyBaseURL       string
+}
+
+// allowAllSubjects in BRIDGE_ALLOWED_SUBJECTS accepts any subject of a trusted issuer.
+const allowAllSubjects = "*"
+
+// pullsFromRemoteCluster reports whether pull mode reads from another cluster, in
+// which case source and target namespaces may share a name.
+func (c runtimeConfig) pullsFromRemoteCluster() bool {
+	return c.sourceProvider == sourceProviderBridge || c.hostKubeconfig != "" || c.hostAPIServer != ""
 }
 
 func loadRuntimeConfig() (runtimeConfig, map[string]struct{}, error) {
@@ -51,6 +64,10 @@ func loadRuntimeConfig() (runtimeConfig, map[string]struct{}, error) {
 		return runtimeConfig{}, nil, fmt.Errorf("invalid SOURCE_PROVIDER %q (expected %q or %q)", sourceProvider, sourceProviderKubernetes, sourceProviderBridge)
 	}
 
+	if sourceProvider == sourceProviderBridge && syncMode != modePull {
+		return runtimeConfig{}, nil, errors.New("SOURCE_PROVIDER=bridge is only supported when SYNC_MODE=pull")
+	}
+
 	pullNamespaceIsolation, err := parseBoolEnv("PULL_NAMESPACE_ISOLATION", false)
 	if err != nil {
 		return runtimeConfig{}, nil, fmt.Errorf("invalid PULL_NAMESPACE_ISOLATION: %w", err)
@@ -61,7 +78,7 @@ func loadRuntimeConfig() (runtimeConfig, map[string]struct{}, error) {
 
 	podNamespace := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
 	sourceNamespace := strings.TrimSpace(os.Getenv("SOURCE_NAMESPACE"))
-	if sourceNamespace == "" && pullNamespaceIsolation {
+	if sourceNamespace == "" && (pullNamespaceIsolation || syncMode == modeSource) {
 		sourceNamespace = podNamespace
 	}
 
@@ -88,7 +105,8 @@ func loadRuntimeConfig() (runtimeConfig, map[string]struct{}, error) {
 		sourceProvider:         sourceProvider,
 		kubeconfigSecretName:   strings.TrimSpace(os.Getenv("KUBECONFIG_SECRET_NAME")),
 		kubeconfigSecretKey:    envOrDefault("KUBECONFIG_SECRET_KEY", "config"),
-		hostKubeconfig:         os.Getenv("HOST_KUBECONFIG"),
+		hostKubeconfig:         strings.TrimSpace(os.Getenv("HOST_KUBECONFIG")),
+		localKubeconfig:        strings.TrimSpace(os.Getenv("LOCAL_KUBECONFIG")),
 		hostAPIServer:          strings.TrimSpace(os.Getenv("HOST_API_SERVER")),
 		hostTokenFile:          envOrDefault("HOST_TOKEN_FILE", "/var/run/secrets/kubernetes.io/serviceaccount/token"),
 		hostCAFile:             envOrDefault("HOST_CA_FILE", "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"),
@@ -103,6 +121,8 @@ func loadRuntimeConfig() (runtimeConfig, map[string]struct{}, error) {
 		bridgeCAFile:           strings.TrimSpace(os.Getenv("BRIDGE_CA_FILE")),
 		bridgeTrustIssuers:     splitCSV(os.Getenv("BRIDGE_TRUST_ISSUERS")),
 		bridgeAllowedSubjects:  splitCSVSet(os.Getenv("BRIDGE_ALLOWED_SUBJECTS")),
+		bridgeAudience:         strings.TrimSpace(os.Getenv("BRIDGE_AUDIENCE")),
+		instanceID:             strings.TrimSpace(os.Getenv("INSTANCE_ID")),
 		oidcProxyBaseURL:       strings.TrimSpace(os.Getenv("OIDC_PROXY_BASE_URL")),
 	}
 
@@ -126,11 +146,26 @@ func loadRuntimeConfig() (runtimeConfig, map[string]struct{}, error) {
 		return runtimeConfig{}, nil, errors.New("BRIDGE_POLL_INTERVAL must be greater than zero")
 	}
 
+	cfg.resyncInterval, err = parseDurationEnv("RESYNC_INTERVAL", 10*time.Minute)
+	if err != nil {
+		return runtimeConfig{}, nil, fmt.Errorf("invalid RESYNC_INTERVAL: %w", err)
+	}
+	if cfg.resyncInterval < 0 {
+		return runtimeConfig{}, nil, errors.New("RESYNC_INTERVAL must not be negative")
+	}
+
+	if cfg.syncMode == modeSource && len(cfg.bridgeTrustIssuers) > 0 && len(cfg.bridgeAllowedSubjects) == 0 {
+		return runtimeConfig{}, nil, fmt.Errorf("BRIDGE_TRUST_ISSUERS requires BRIDGE_ALLOWED_SUBJECTS; without it every identity of the issuer could read the source secrets (set it to %q to allow that)", allowAllSubjects)
+	}
+	if _, ok := cfg.bridgeAllowedSubjects[allowAllSubjects]; ok {
+		cfg.bridgeAllowedSubjects = nil
+	}
+
 	if cfg.targetNamespace == "" {
 		cfg.targetNamespace = cfg.podNamespace
 	}
 	if (cfg.syncMode == modePull || cfg.syncMode == modeSource) && strings.TrimSpace(cfg.sourceNamespace) == "" {
-		return runtimeConfig{}, nil, errors.New("SYNC_MODE=pull or SYNC_MODE=source requires SOURCE_NAMESPACE")
+		return runtimeConfig{}, nil, errors.New("SYNC_MODE=pull requires SOURCE_NAMESPACE; SYNC_MODE=source requires SOURCE_NAMESPACE or POD_NAMESPACE")
 	}
 	if cfg.syncMode == modePull && strings.TrimSpace(cfg.targetNamespace) == "" {
 		return runtimeConfig{}, nil, errors.New("SYNC_MODE=pull requires TARGET_NAMESPACE or POD_NAMESPACE")
@@ -138,7 +173,7 @@ func loadRuntimeConfig() (runtimeConfig, map[string]struct{}, error) {
 	if cfg.syncMode == modePull && cfg.sourceProvider == sourceProviderBridge && cfg.bridgeBaseURL == "" {
 		return runtimeConfig{}, nil, errors.New("SOURCE_PROVIDER=bridge requires BRIDGE_BASE_URL")
 	}
-	if cfg.syncMode == modePull && cfg.sourceNamespace == cfg.targetNamespace && cfg.hostAPIServer == "" && cfg.hostKubeconfig == "" {
+	if cfg.syncMode == modePull && !cfg.pullsFromRemoteCluster() && cfg.sourceNamespace == cfg.targetNamespace {
 		return runtimeConfig{}, nil, fmt.Errorf("invalid configuration: SOURCE_NAMESPACE and TARGET_NAMESPACE cannot be the same (%q) when running in pull mode on the same cluster", cfg.sourceNamespace)
 	}
 	if err := validateNamespace("POD_NAMESPACE", cfg.podNamespace); err != nil {
@@ -164,28 +199,19 @@ func validateNamespace(name, namespace string) error {
 	return nil
 }
 
+// loadConfig loads kubeconfig, or the in-cluster config when it is empty.
 func loadConfig(kubeconfig string) (*rest.Config, error) {
-	if strings.TrimSpace(kubeconfig) == "" {
-		cfg, err := rest.InClusterConfig()
-		if err == nil {
-			return cfg, nil
-		}
-		return nil, fmt.Errorf("in-cluster config failed and no kubeconfig provided: %w", err)
+	if kubeconfig != "" {
+		return clientcmd.BuildConfigFromFlags("", kubeconfig)
 	}
-	return clientcmd.BuildConfigFromFlags("", kubeconfig)
+	cfg, err := rest.InClusterConfig()
+	if err != nil {
+		return nil, fmt.Errorf("no kubeconfig provided and in-cluster config failed (set LOCAL_KUBECONFIG to run outside a cluster): %w", err)
+	}
+	return cfg, nil
 }
 
-func loadHostPullConfig(kubeconfig, hostAPIServer, tokenFile, caFile string) (*rest.Config, error) {
-	if strings.TrimSpace(kubeconfig) != "" {
-		return loadConfig(kubeconfig)
-	}
-	if strings.TrimSpace(hostAPIServer) == "" {
-		cfg, err := rest.InClusterConfig()
-		if err == nil {
-			return cfg, nil
-		}
-		return nil, fmt.Errorf("in-cluster config failed and HOST_API_SERVER is not set: %w", err)
-	}
+func loadHostPullConfig(hostAPIServer, tokenFile, caFile string) (*rest.Config, error) {
 	if strings.TrimSpace(tokenFile) == "" {
 		return nil, errors.New("HOST_TOKEN_FILE is required when HOST_KUBECONFIG is not set")
 	}

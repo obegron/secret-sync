@@ -4,12 +4,14 @@ fullnameOverride: ""
 namespace:
   create: false
 
+# There is no leader election; keep this at 1 in push and pull mode.
 replicaCount: 1
 
 image:
   repository: docker.io/obegron/secret-sync-controller
   tag: ""
   pullPolicy: IfNotPresent
+imagePullSecrets: []
 
 serviceAccount:
   create: true
@@ -17,6 +19,8 @@ serviceAccount:
 
 rbac:
   create: true
+  # Only read access to controller.sourceNamespace (default: release namespace).
+  # Use for push mode with controller.hostKubeconfig.
   namespaced: false
 
 controller:
@@ -37,12 +41,25 @@ controller:
   bridgeCAFile: ""
   bridgePollInterval: 15s
   bridgeTrustIssuers: ""
+  # Required with bridgeTrustIssuers. Comma-separated token subjects, for example
+  # system:serviceaccount:<namespace>:<name>, or "*" for any subject.
   bridgeAllowedSubjects: ""
+  # Audience for bridge tokens; set the same value on both sides. In source mode
+  # tokens must carry it. With sourceProvider=bridge a token with this audience is
+  # mounted and used instead of bridgeTokenFile.
+  bridgeAudience: ""
   oidcProxyEnabled: false
   oidcProxyBaseURL: ""
   defaultDeletePolicy: delete
   pullNamespaceIsolation: false
   allowedSyncTargets: ""
+  # How often all sources are re-checked, which restores targets that were
+  # changed or deleted. "0" disables it. Not used with sourceProvider=bridge.
+  resyncInterval: 10m
+  # Marks copies made by this installation, so orphans can be cleaned up at
+  # startup. Defaults to the UID of the ServiceAccount. If you set it, it must be
+  # unique among all installations that write to the same cluster.
+  instanceID: ""
   metricsBindAddress: :8080
 
 probes:
@@ -57,6 +74,20 @@ probes:
     periodSeconds: 5
     timeoutSeconds: 2
     failureThreshold: 3
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
 
 resources: {}
 service:

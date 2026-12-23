@@ -34,6 +34,12 @@ func (t syncTarget) targetName(sourceName string) string {
 	return sourceName
 }
 
+// objectKey identifies the Secret a target resolves to, regardless of whether the
+// target name was given explicitly.
+func (t syncTarget) objectKey(sourceName string) string {
+	return t.Namespace + "/" + t.targetName(sourceName)
+}
+
 func parseTargets(raw string) ([]syncTarget, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
