@@ -4,8 +4,8 @@ Copies selected Kubernetes Secrets to other namespaces and clusters, and keeps t
 
 Typical uses:
 
-- **Fan out Secrets from Vault or another secret manager.** An operator writes Secrets to one namespace with one identity, and this controller copies them to the namespaces that need them. See [Vault fan-out](docs/setups.md#fan-out-from-vault).
-- **Give a vcluster its Secrets.** The host pushes into the vcluster, or the vcluster pulls. When a vcluster is recreated, its Secrets come back without another login to the secret manager. See [Push into a vcluster](docs/setups.md#push-into-a-vcluster).
+- **Fan out Secrets from a central secret store.** A secret operator writes to one namespace with one identity, and this controller copies the Secrets to the namespaces that need them. See [Fan out from one namespace](docs/setups.md#fan-out-from-one-namespace).
+- **Give a vcluster its Secrets.** The host pushes into the vcluster, or the vcluster pulls. When a vcluster is recreated, its Secrets come back without another login to the secret store. See [Push into a vcluster](docs/setups.md#push-into-a-vcluster).
 - **Share a Secret between namespaces**, such as a registry credential or a wildcard certificate.
 
 | Mode | Runs in | Reads from | Writes to |
@@ -44,7 +44,7 @@ If the copy does not appear, look at the events on the source Secret:
 kubectl -n default get events --field-selector involvedObject.name=db-credentials
 ```
 
-More setups, including vcluster, Vault and remote clusters: [docs/setups.md](docs/setups.md).
+More setups, including fan-out, vclusters and remote clusters: [docs/setups.md](docs/setups.md).
 
 ## Source Secret contract
 
