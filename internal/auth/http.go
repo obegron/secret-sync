@@ -41,7 +41,22 @@ func newBearerTokenClient(caFile string, timeout time.Duration, authTransport *b
 	}
 
 	authTransport.underlying = transport
-	return &http.Client{Timeout: timeout, Transport: authTransport}, nil
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: authTransport,
+		// The transport adds the token to every request, so following a redirect
+		// to another origin would hand the token to that origin.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			origin := via[0].URL
+			if req.URL.Scheme != origin.Scheme || req.URL.Host != origin.Host {
+				return fmt.Errorf("refusing redirect from %s to %s", origin.Host, req.URL.Host)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		},
+	}, nil
 }
 
 type bearerAuthTransport struct {

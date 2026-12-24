@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -98,24 +99,29 @@ func (c *controller) handleStatus(w http.ResponseWriter, _ *http.Request) {
 
 func (c *controller) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	fmt.Fprintf(w, "secret_sync_reconcile_total %d\n", c.metrics.reconcileTotal.Load())
-	fmt.Fprintf(w, "secret_sync_reconcile_errors_total %d\n", c.metrics.reconcileErrors.Load())
-	fmt.Fprintf(w, "secret_sync_delete_total %d\n", c.metrics.deleteTotal.Load())
-	fmt.Fprintf(w, "secret_sync_delete_errors_total %d\n", c.metrics.deleteErrors.Load())
-	fmt.Fprintf(w, "secret_sync_created_total %d\n", c.metrics.syncCreatedTotal.Load())
-	fmt.Fprintf(w, "secret_sync_updated_total %d\n", c.metrics.syncUpdatedTotal.Load())
-	fmt.Fprintf(w, "secret_sync_recreated_total %d\n", c.metrics.syncRecreatedTotal.Load())
-	fmt.Fprintf(w, "secret_sync_deleted_total %d\n", c.metrics.syncDeletedTotal.Load())
-	fmt.Fprintf(w, "secret_sync_event_normal_total %d\n", c.metrics.eventNormalTotal.Load())
-	fmt.Fprintf(w, "secret_sync_event_warning_total %d\n", c.metrics.eventWarningTotal.Load())
-	fmt.Fprintf(w, "secret_sync_event_error_total %d\n", c.metrics.eventErrorTotal.Load())
-	fmt.Fprintf(w, "secret_sync_bridge_poll_success_total %d\n", c.metrics.bridgePollSuccess.Load())
-	fmt.Fprintf(w, "secret_sync_bridge_poll_error_total %d\n", c.metrics.bridgePollErrors.Load())
-	fmt.Fprintf(w, "secret_sync_last_success_unixtime %d\n", c.metrics.lastSuccessUnix.Load())
-	fmt.Fprintf(w, "secret_sync_last_error_unixtime %d\n", c.metrics.lastErrorUnix.Load())
-	fmt.Fprintf(w, "secret_sync_last_duration_seconds %f\n", float64(c.metrics.lastDurationNanos.Load())/float64(time.Second))
-	fmt.Fprintf(w, "secret_sync_ready %d\n", boolToMetric(c.ready.Load()))
-	fmt.Fprintf(w, "secret_sync_mode_info{mode=%q,source_provider=%q} 1\n", c.cfg.syncMode, c.cfg.sourceProvider)
+	writeMetric(w, "secret_sync_reconcile_total", "counter", c.metrics.reconcileTotal.Load())
+	writeMetric(w, "secret_sync_reconcile_errors_total", "counter", c.metrics.reconcileErrors.Load())
+	writeMetric(w, "secret_sync_delete_total", "counter", c.metrics.deleteTotal.Load())
+	writeMetric(w, "secret_sync_delete_errors_total", "counter", c.metrics.deleteErrors.Load())
+	writeMetric(w, "secret_sync_created_total", "counter", c.metrics.syncCreatedTotal.Load())
+	writeMetric(w, "secret_sync_updated_total", "counter", c.metrics.syncUpdatedTotal.Load())
+	writeMetric(w, "secret_sync_recreated_total", "counter", c.metrics.syncRecreatedTotal.Load())
+	writeMetric(w, "secret_sync_deleted_total", "counter", c.metrics.syncDeletedTotal.Load())
+	writeMetric(w, "secret_sync_event_normal_total", "counter", c.metrics.eventNormalTotal.Load())
+	writeMetric(w, "secret_sync_event_warning_total", "counter", c.metrics.eventWarningTotal.Load())
+	writeMetric(w, "secret_sync_event_error_total", "counter", c.metrics.eventErrorTotal.Load())
+	writeMetric(w, "secret_sync_bridge_poll_success_total", "counter", c.metrics.bridgePollSuccess.Load())
+	writeMetric(w, "secret_sync_bridge_poll_error_total", "counter", c.metrics.bridgePollErrors.Load())
+	writeMetric(w, "secret_sync_last_success_unixtime", "gauge", c.metrics.lastSuccessUnix.Load())
+	writeMetric(w, "secret_sync_last_error_unixtime", "gauge", c.metrics.lastErrorUnix.Load())
+	writeMetric(w, "secret_sync_last_duration_seconds", "gauge", float64(c.metrics.lastDurationNanos.Load())/float64(time.Second))
+	writeMetric(w, "secret_sync_ready", "gauge", boolToMetric(c.ready.Load()))
+	fmt.Fprintf(w, "# TYPE secret_sync_mode_info gauge\nsecret_sync_mode_info{mode=%q,source_provider=%q} 1\n", c.cfg.syncMode, c.cfg.sourceProvider)
+	fmt.Fprintf(w, "# TYPE secret_sync_build_info gauge\nsecret_sync_build_info{version=%q} 1\n", Version)
+}
+
+func writeMetric(w io.Writer, name, kind string, value any) {
+	fmt.Fprintf(w, "# TYPE %s %s\n%s %v\n", name, kind, name, value)
 }
 
 func boolToMetric(value bool) int {

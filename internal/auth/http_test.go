@@ -53,6 +53,29 @@ func TestBearerTokenFileClientReloadsRotatedToken(t *testing.T) {
 	}
 }
 
+func TestBearerTokenClientRefusesCrossOriginRedirect(t *testing.T) {
+	leaked := false
+	other := newIPv4TestServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		leaked = r.Header.Get("Authorization") != ""
+	}))
+	defer other.Close()
+	origin := newIPv4TestServer(t, http.RedirectHandler(other.URL, http.StatusFound))
+	defer origin.Close()
+
+	client, err := NewBearerTokenClient("token", "", time.Second)
+	if err != nil {
+		t.Fatalf("NewBearerTokenClient() error = %v", err)
+	}
+	resp, err := client.Get(origin.URL)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("client.Get() expected redirect to be refused")
+	}
+	if leaked {
+		t.Fatal("token was sent to another origin")
+	}
+}
+
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) {

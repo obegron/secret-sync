@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.26.5-alpine AS builder
+# Build on the native platform and cross-compile. Keep the Go version in line with go.mod.
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 WORKDIR /app
 
 RUN apk add --no-cache ca-certificates \
@@ -12,8 +13,10 @@ RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+# No defaults: a default would override the platform BuildKit sets, and every
+# image would contain a binary for the default architecture.
+ARG TARGETOS
+ARG TARGETARCH
 ARG VERSION=dev
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" -o /app/secret-sync-controller ./cmd/secret-sync-controller

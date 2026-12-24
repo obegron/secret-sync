@@ -18,10 +18,25 @@
 {{- end -}}
 {{- end -}}
 
-{{- define "secret-sync-controller.rbacNamespace" -}}
-{{- if and (or .Values.rbac.namespaced (eq .Values.controller.syncMode "source")) .Values.controller.sourceNamespace -}}
+{{/* Source mode and namespaced RBAC can only read one namespace. */}}
+{{- define "secret-sync-controller.namespacedRBAC" -}}
+{{- if or .Values.rbac.namespaced (eq .Values.controller.syncMode "source") -}}true{{- end -}}
+{{- end -}}
+
+{{/* Namespace to read sources from; empty means all namespaces (push mode only). */}}
+{{- define "secret-sync-controller.sourceNamespace" -}}
+{{- if .Values.controller.sourceNamespace -}}
 {{- .Values.controller.sourceNamespace -}}
-{{- else -}}
+{{- else if include "secret-sync-controller.namespacedRBAC" . -}}
 {{- .Release.Namespace -}}
 {{- end -}}
+{{- end -}}
+
+{{/* Whether to mount a ServiceAccount token with the bridge audience. */}}
+{{- define "secret-sync-controller.bridgeToken" -}}
+{{- if and (eq .Values.controller.sourceProvider "bridge") .Values.controller.bridgeAudience -}}true{{- end -}}
+{{- end -}}
+
+{{- define "secret-sync-controller.httpPort" -}}
+{{- .Values.controller.metricsBindAddress | splitList ":" | last -}}
 {{- end -}}

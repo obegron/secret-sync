@@ -70,15 +70,7 @@ func (c *controller) fetchLocalOIDCPath(ctx context.Context, path string) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	client, err := auth.NewBearerTokenFileClient(
-		"/var/run/secrets/kubernetes.io/serviceaccount/token",
-		"/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
-		10*time.Second,
-	)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.Do(req)
+	resp, err := c.oidcProxyClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -87,6 +79,14 @@ func (c *controller) fetchLocalOIDCPath(ctx context.Context, path string) ([]byt
 		return nil, fmt.Errorf("local oidc upstream returned %d", resp.StatusCode)
 	}
 	return io.ReadAll(resp.Body)
+}
+
+func newOIDCProxyClient() (*http.Client, error) {
+	return auth.NewBearerTokenFileClient(
+		"/var/run/secrets/kubernetes.io/serviceaccount/token",
+		"/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+		10*time.Second,
+	)
 }
 
 func localKubernetesAPIBase() string {

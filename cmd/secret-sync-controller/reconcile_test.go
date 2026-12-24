@@ -247,6 +247,55 @@ func TestReconcileIntoNamespaceImmutableRecreates(t *testing.T) {
 	}
 }
 
+func TestReconcileIntoNamespaceTypeChangeRecreates(t *testing.T) {
+	client := fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "target-ns",
+			Name:      "target-secret",
+			Annotations: map[string]string{
+				annManagedBy: controllerName,
+				annSourceRef: "source-ns/source-secret",
+			},
+		},
+		Type: corev1.SecretTypeOpaque,
+	})
+	ctrl := &controller{hostClient: fake.NewSimpleClientset()}
+	src := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "source-ns", Name: "source-secret"},
+		Type:       corev1.SecretTypeBasicAuth,
+		Data:       map[string][]byte{"username": []byte("u"), "password": []byte("p")},
+	}
+	checksum, err := secretChecksum(src)
+	if err != nil {
+		t.Fatalf("secretChecksum() error = %v", err)
+	}
+	if err := ctrl.reconcileIntoNamespace(context.Background(), client, src, "target-ns", "target-secret", "cluster/target-ns/target-secret", checksum); err != nil {
+		t.Fatalf("reconcileIntoNamespace() error = %v", err)
+	}
+	if got := ctrl.metrics.syncRecreatedTotal.Load(); got != 1 {
+		t.Fatalf("syncRecreatedTotal = %d, want 1", got)
+	}
+	got, err := client.CoreV1().Secrets("target-ns").Get(context.Background(), "target-secret", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if got.Type != corev1.SecretTypeBasicAuth {
+		t.Fatalf("type = %q, want %q", got.Type, corev1.SecretTypeBasicAuth)
+	}
+}
+
+func TestPushTargetInSourceNamespace(t *testing.T) {
+	src := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "s"}}
+	target := syncTarget{Kind: targetKindCluster, Namespace: "app"}
+	if err := (&controller{}).validateTargetForSource(src, target); err == nil {
+		t.Fatal("validateTargetForSource() expected same-cluster rejection")
+	}
+	remote := &controller{cfg: runtimeConfig{hostKubeconfig: "/etc/target/config"}}
+	if err := remote.validateTargetForSource(src, target); err != nil {
+		t.Fatalf("validateTargetForSource() remote cluster error = %v", err)
+	}
+}
+
 func TestReconcileIntoNamespaceRepairsTargetDataDrift(t *testing.T) {
 	src := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "source-ns", Name: "source-secret"},
@@ -380,7 +429,7 @@ func TestHandleDeletePullPolicies(t *testing.T) {
 		},
 	}
 
-	if err := ctrl.handleDeletePull(context.Background(), src); err != nil {
+	if err := ctrl.handleDeletePull(context.Background(), src, []syncTarget{{Kind: targetKindCluster, Namespace: "target-ns"}}); err != nil {
 		t.Fatalf("handleDeletePull() delete error = %v", err)
 	}
 	if _, err := ctrl.localClient.CoreV1().Secrets("target-ns").Get(context.Background(), "source-secret", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
@@ -409,7 +458,7 @@ func TestHandleDeletePullPolicies(t *testing.T) {
 	}
 	retainSrc := src.DeepCopy()
 	retainSrc.Annotations = map[string]string{annDeletePolicy: "retain"}
-	if err := retainController.handleDeletePull(context.Background(), retainSrc); err != nil {
+	if err := retainController.handleDeletePull(context.Background(), retainSrc, []syncTarget{{Kind: targetKindCluster, Namespace: "target-ns"}}); err != nil {
 		t.Fatalf("handleDeletePull() retain error = %v", err)
 	}
 	if _, err := retainController.localClient.CoreV1().Secrets("target-ns").Get(context.Background(), "source-secret", metav1.GetOptions{}); err != nil {
@@ -491,7 +540,7 @@ func TestHandleDeletePullInvalidDeletePolicyFallsBackToDefault(t *testing.T) {
 		},
 	}
 
-	if err := ctrl.handleDeletePull(context.Background(), src); err != nil {
+	if err := ctrl.handleDeletePull(context.Background(), src, []syncTarget{{Kind: targetKindCluster, Namespace: "target-ns"}}); err != nil {
 		t.Fatalf("handleDeletePull() error = %v", err)
 	}
 	if _, err := ctrl.localClient.CoreV1().Secrets("target-ns").Get(context.Background(), "source-secret", metav1.GetOptions{}); err != nil {

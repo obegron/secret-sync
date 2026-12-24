@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -33,9 +34,8 @@ func (c *controller) reconcileIntoNamespace(ctx context.Context, targetClient ku
 
 	desired := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        targetName,
-			Namespace:   targetNamespace,
-			Annotations: managedTargetAnnotations(nil, expectedSourceRef, checksum),
+			Name:      targetName,
+			Namespace: targetNamespace,
 		},
 		Type:      src.Type,
 		Data:      src.Data,
@@ -43,6 +43,7 @@ func (c *controller) reconcileIntoNamespace(ctx context.Context, targetClient ku
 	}
 
 	if apierrors.IsNotFound(err) {
+		desired.Labels, desired.Annotations = c.managedMetadata(desired.ObjectMeta, src, checksum)
 		_, createErr := targetClient.CoreV1().Secrets(targetNamespace).Create(ctx, desired, metav1.CreateOptions{})
 		if apierrors.IsNotFound(createErr) {
 			msg := fmt.Sprintf("target namespace %q not found for %q", targetNamespace, targetID)
@@ -64,35 +65,44 @@ func (c *controller) reconcileIntoNamespace(ctx context.Context, targetClient ku
 		c.emitWarningEvent(ctx, src, eventReasonTargetOwned, msg)
 		return errors.New(msg)
 	}
-	desired.Labels = maps.Clone(existing.Labels)
-	desired.Annotations = managedTargetAnnotations(existing.Annotations, expectedSourceRef, checksum)
+	desired.Labels, desired.Annotations = c.managedMetadata(existing.ObjectMeta, src, checksum)
 
 	existingChecksum, err := secretChecksum(existing)
 	if err != nil {
 		return fmt.Errorf("compute existing target checksum: %w", err)
 	}
-	if existing.Annotations[annChecksum] == checksum && existingChecksum == checksum {
+	if existingChecksum == checksum {
+		if !maps.Equal(existing.Labels, desired.Labels) || !maps.Equal(existing.Annotations, desired.Annotations) {
+			// Allowed for immutable Secrets too, so this never needs a recreate.
+			existing.Labels, existing.Annotations = desired.Labels, desired.Annotations
+			if _, err := targetClient.CoreV1().Secrets(targetNamespace).Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+				return fmt.Errorf("update target metadata: %w", err)
+			}
+			c.logReconcileAction("updated metadata", src, targetID, targetNamespace, targetName)
+			return nil
+		}
 		c.logVerbosef("skip update source=%s/%s target=%s targetSecret=%s/%s: checksum unchanged", src.Namespace, src.Name, targetID, targetNamespace, targetName)
 		return nil
 	}
 
-	if existing.Immutable != nil && *existing.Immutable {
-		if delErr := targetClient.CoreV1().Secrets(targetNamespace).Delete(ctx, targetName, metav1.DeleteOptions{}); delErr != nil {
-			return fmt.Errorf("delete immutable secret before recreate: %w", delErr)
+	// Kubernetes rejects changes to immutable Secrets and to the type of any
+	// Secret, so both need a recreate.
+	if (existing.Immutable != nil && *existing.Immutable) || existing.Type != desired.Type {
+		if delErr := deleteTargetSecret(ctx, targetClient, existing); delErr != nil && !apierrors.IsNotFound(delErr) {
+			return fmt.Errorf("delete secret before recreate: %w", delErr)
 		}
 		_, createErr := targetClient.CoreV1().Secrets(targetNamespace).Create(ctx, desired, metav1.CreateOptions{})
 		if createErr == nil {
 			c.metrics.syncRecreatedTotal.Add(1)
-			c.emitNormalEvent(ctx, src, eventReasonUpdated, fmt.Sprintf("recreated immutable secret in %s", targetID))
+			c.emitNormalEvent(ctx, src, eventReasonUpdated, fmt.Sprintf("recreated synced secret in %s", targetID))
 			c.logReconcileAction("recreated", src, targetID, targetNamespace, targetName)
 		}
 		return createErr
 	}
 
-	existing.Type = desired.Type
 	existing.Data = desired.Data
 	existing.Immutable = desired.Immutable
-	existing.Annotations = desired.Annotations
+	existing.Labels, existing.Annotations = desired.Labels, desired.Annotations
 	_, updateErr := targetClient.CoreV1().Secrets(targetNamespace).Update(ctx, existing, metav1.UpdateOptions{})
 	if updateErr == nil {
 		c.metrics.syncUpdatedTotal.Add(1)
@@ -102,15 +112,91 @@ func (c *controller) reconcileIntoNamespace(ctx context.Context, targetClient ku
 	return updateErr
 }
 
-func managedTargetAnnotations(existing map[string]string, sourceRef, checksum string) map[string]string {
-	annotations := maps.Clone(existing)
-	if annotations == nil {
-		annotations = make(map[string]string, 3)
+// deleteTargets removes the copies of src from the given targets, honouring the
+// delete policy. Secrets this controller does not own are left alone.
+func (c *controller) deleteTargets(
+	ctx context.Context,
+	targetClient kubernetes.Interface,
+	validate func(*corev1.Secret, syncTarget) error,
+	src *corev1.Secret,
+	targets []syncTarget,
+) error {
+	retain := c.deletePolicyFor(src) == "retain"
+	if retain {
+		c.logVerbosef("retain targets of source=%s/%s due to delete policy", src.Namespace, src.Name)
+		if c.instanceID == "" {
+			return nil
+		}
 	}
-	annotations[annManagedBy] = controllerName
-	annotations[annSourceRef] = sourceRef
-	annotations[annChecksum] = checksum
-	return annotations
+
+	var errs []error
+	for _, target := range targets {
+		if err := validate(src, target); err != nil {
+			c.logVerbosef("skip delete source=%s/%s target=%s: %v", src.Namespace, src.Name, target.ID(), err)
+			continue
+		}
+
+		targetName := target.targetName(src.Name)
+		existing, err := targetClient.CoreV1().Secrets(target.Namespace).Get(ctx, targetName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", target.ID(), err))
+			continue
+		}
+		if err := ensureManagedTarget(existing, sourceKey(src)); err != nil {
+			c.logVerbosef("skip delete source=%s/%s target=%s: not owned: %v", src.Namespace, src.Name, target.ID(), err)
+			continue
+		}
+
+		if retain {
+			// Without the label the startup check no longer considers this copy.
+			if _, ok := existing.Labels[labelInstance]; !ok {
+				continue
+			}
+			delete(existing.Labels, labelInstance)
+			_, err := targetClient.CoreV1().Secrets(target.Namespace).Update(ctx, existing, metav1.UpdateOptions{})
+			if err != nil && !apierrors.IsNotFound(err) {
+				errs = append(errs, fmt.Errorf("%s: release retained copy: %w", target.ID(), err))
+			}
+			continue
+		}
+
+		err = deleteTargetSecret(ctx, targetClient, existing)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", target.ID(), err))
+			continue
+		}
+		c.metrics.syncDeletedTotal.Add(1)
+		c.logReconcileAction("deleted", src, target.ID(), target.Namespace, targetName)
+	}
+	return joinErrors(errs)
+}
+
+func (c *controller) deletePolicyFor(src *corev1.Secret) string {
+	raw := src.Annotations[annDeletePolicy]
+	policy := normalizeDeletePolicy(raw)
+	if policy != "" {
+		return policy
+	}
+	if strings.TrimSpace(raw) != "" {
+		c.logVerbosef("invalid delete policy source=%s/%s: %q, falling back to default %q", src.Namespace, src.Name, raw, c.cfg.defaultDeletePolicy)
+	}
+	return c.cfg.defaultDeletePolicy
+}
+
+// deleteTargetSecret deletes exactly the object that was inspected, not a Secret
+// that replaced it in the meantime.
+func deleteTargetSecret(ctx context.Context, client kubernetes.Interface, existing *corev1.Secret) error {
+	options := metav1.DeleteOptions{}
+	if existing.UID != "" {
+		options.Preconditions = metav1.NewUIDPreconditions(string(existing.UID))
+	}
+	return client.CoreV1().Secrets(existing.Namespace).Delete(ctx, existing.Name, options)
 }
 
 func (c *controller) isTargetAllowed(target syncTarget) bool {

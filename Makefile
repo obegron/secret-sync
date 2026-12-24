@@ -1,5 +1,8 @@
 .DEFAULT_GOAL := build
+# The integration recipes rely on "set -o pipefail".
+SHELL := /bin/bash
 
+CHART ?= charts/secret-sync-controller
 BINARY ?= secret-sync-controller
 OIDC_HELPER_BINARY ?= oidc-helper
 VERSION_FILE ?= VERSION
@@ -34,6 +37,7 @@ VCLUSTER_CONTROLLER_NAMESPACE ?= secret-sync-vcluster-system
 VCLUSTER_CONTROLLER_RELEASE ?= secret-sync-controller
 VCLUSTER_HOST_ACCESS_SECRET ?= secret-sync-host-access
 VCLUSTER_HOST_ACCESS_SA ?= secret-sync-vcluster-host
+VCLUSTER_BRIDGE_AUDIENCE ?= secret-sync
 
 .PHONY: help tidy tidy-check fmt fmt-check vet test test-race check helm-lint build build-oidc-helper docker-build-local docker-build docker-push show-version set-version scan-image run run-oidc-helper clean check-tools integration-up integration-test integration-test-pull integration-test-vcluster integration-test-vcluster-bridge integration-test-collision integration-down
 
@@ -69,8 +73,17 @@ test-race: ## Run unit tests with the race detector
 
 check: fmt-check tidy-check vet test ## Run the local Go quality gate
 
-helm-lint: ## Lint the Helm chart
-	helm lint charts/secret-sync-controller
+helm-lint: ## Lint the Helm chart and render its main configurations
+	helm lint --strict $(CHART)
+	@for args in \
+		"" \
+		"--set rbac.namespaced=true" \
+		"--set controller.syncMode=source" \
+		"--set controller.syncMode=pull --set controller.sourceNamespace=a --set controller.targetNamespace=b" \
+		"--set controller.syncMode=pull --set controller.sourceProvider=bridge --set controller.sourceNamespace=a --set controller.bridgeAudience=x" \
+		"--set ingress.enabled=true"; do \
+		helm template secret-sync-controller $(CHART) --namespace secret-sync-system $$args >/dev/null || exit 1; \
+	done
 
 docker-build-local: ## Build local container image for current architecture
 	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE_NAME):$(VERSION) -t $(IMAGE_NAME):latest .
@@ -103,8 +116,9 @@ scan-image: docker-build-local ## Scan local container image with Trivy
 		--no-progress \
 		"$(IMAGE_NAME):$(VERSION)"
 
-run: ## Run controller locally
-	go run -ldflags="-X main.Version=$(VERSION)" ./cmd/secret-sync-controller
+run: ## Run controller locally (usage: make run LOCAL_KUBECONFIG=~/.kube/config)
+	@test -n "$(LOCAL_KUBECONFIG)" || { echo "LOCAL_KUBECONFIG is required; the controller syncs Secrets in that kubeconfig's current context"; exit 1; }
+	LOCAL_KUBECONFIG="$(LOCAL_KUBECONFIG)" go run -ldflags="-X main.Version=$(VERSION)" ./cmd/secret-sync-controller
 
 run-oidc-helper: ## Run OIDC helper locally
 	go run -ldflags="-X main.Version=$(VERSION)" ./cmd/oidc-helper
@@ -200,6 +214,14 @@ integration-test: integration-up ## Run full integration test and validate synce
 	[ "$$cluster2_password2" = "supersecret2" ]; \
 	reasons2=$$(kubectl -n "$(SOURCE_NAMESPACE)" get events --field-selector involvedObject.kind=Secret,involvedObject.name="$(SOURCE_SECRET_NAME)" -o jsonpath='{range .items[*]}{.reason}{"\n"}{end}'); \
 	echo "$$reasons2" | grep -q 'SyncUpdated'; \
+	echo "checking cleanup of a copy whose source is deleted while the controller is down"; \
+	kubectl -n "$(CONTROLLER_NAMESPACE)" scale deployment/secret-sync-controller --replicas=0; \
+	kubectl -n "$(CONTROLLER_NAMESPACE)" wait --for=delete pod -l app=secret-sync-controller --timeout=60s; \
+	kubectl -n "$(SOURCE_NAMESPACE)" delete secret "$(SOURCE_SECRET_NAME)"; \
+	kubectl -n "$(CLUSTER_TARGET_NAMESPACE)" get secret "$(SOURCE_SECRET_NAME)" >/dev/null; \
+	kubectl -n "$(CONTROLLER_NAMESPACE)" scale deployment/secret-sync-controller --replicas=1; \
+	kubectl -n "$(CLUSTER_TARGET_NAMESPACE)" wait --for=delete secret/"$(SOURCE_SECRET_NAME)" --timeout=60s; \
+	kubectl -n "$(CLUSTER_TARGET_NAMESPACE_2)" wait --for=delete secret/"$$SOURCE_SECRET_ALT_NAME" --timeout=60s; \
 	echo "integration test passed"; \
 	kill $$HPF_PID >/dev/null 2>&1 || true; \
 	trap - EXIT
@@ -224,13 +246,14 @@ integration-test-pull: integration-up ## Run pull-mode integration test with sta
 	kubectl -n "$(CONTROLLER_NAMESPACE)" rollout status deployment/secret-sync-controller --timeout=180s; \
 	printf '%s\n' '{"issuer":"https://kubernetes.default.svc","jwks_uri":"https://placeholder.invalid/openid/v1/jwks","response_types_supported":["id_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256"]}' > "$(INTEGRATION_TMP_DIR)/static-oidc-config.json"; \
 	printf '%s\n' '{"keys":[]}' > "$(INTEGRATION_TMP_DIR)/static-jwks.json"; \
+	go build -o "$(INTEGRATION_TMP_DIR)/oidc-helper" ./cmd/oidc-helper; \
 	OIDC_HELPER_PORT=19191; \
 	ENVIRONMENT_BASE_URL="http://127.0.0.1:$$OIDC_HELPER_PORT" \
 	OIDC_MODE=static \
 	PORT=$$OIDC_HELPER_PORT \
 	STATIC_OIDC_CONFIG_FILE="$(INTEGRATION_TMP_DIR)/static-oidc-config.json" \
 	STATIC_JWKS_FILE="$(INTEGRATION_TMP_DIR)/static-jwks.json" \
-	go run -ldflags="-X main.Version=$(VERSION)" ./cmd/oidc-helper > "$(INTEGRATION_TMP_DIR)/oidc-helper.log" 2>&1 & \
+	"$(INTEGRATION_TMP_DIR)/oidc-helper" > "$(INTEGRATION_TMP_DIR)/oidc-helper.log" 2>&1 & \
 	OIDC_PID=$$!; \
 	trap 'kill $$OIDC_PID >/dev/null 2>&1 || true' EXIT; \
 	for i in $$(seq 1 20); do \
@@ -357,12 +380,13 @@ integration-test-vcluster: check-tools ## Run push-mode integration test into a 
 		--set-string controller.kubeconfigSecretName="vc-$(VCLUSTER_NAME)" \
 		--set-string controller.oidcProxyEnabled=true \
 		--set-string controller.bridgeTrustIssuers="$$HOST_ISSUER=http://$$HOST_GATEWAY_IP:$(VCLUSTER_BRIDGE_PORT)" \
+		--set-string controller.bridgeAudience="$(VCLUSTER_BRIDGE_AUDIENCE)" \
 		--set-string controller.bridgeAllowedSubjects="$$HOST_SOURCE_SUBJECT"; \
 	KUBECONFIG="$$HOST_KUBECONFIG_PATH" kubectl -n "$$HOST_PUSH_NAMESPACE" rollout status deployment/"$$HOST_SOURCE_RELEASE" --timeout=180s; \
 	KUBECONFIG="$$HOST_KUBECONFIG_PATH" kubectl -n "$$HOST_PUSH_NAMESPACE" port-forward --address 0.0.0.0 service/"$$HOST_SOURCE_RELEASE" "$(VCLUSTER_BRIDGE_PORT)":8080 > "$(INTEGRATION_TMP_DIR)/port-forward-source.log" 2>&1 & \
 	SOURCE_PF_PID=$$!; \
 	trap 'kill $$SOURCE_PF_PID >/dev/null 2>&1 || true' EXIT; \
-	SOURCE_TOKEN=$$(KUBECONFIG="$$HOST_KUBECONFIG_PATH" kubectl -n "$$HOST_PUSH_NAMESPACE" create token "$$HOST_SOURCE_RELEASE"); \
+	SOURCE_TOKEN=$$(KUBECONFIG="$$HOST_KUBECONFIG_PATH" kubectl -n "$$HOST_PUSH_NAMESPACE" create token "$$HOST_SOURCE_RELEASE" --audience "$(VCLUSTER_BRIDGE_AUDIENCE)"); \
 	[ -n "$$SOURCE_TOKEN" ]; \
 	for i in $$(seq 1 30); do \
 		if curl --max-time 5 -fsS -H "Authorization: Bearer $$SOURCE_TOKEN" "http://127.0.0.1:$(VCLUSTER_BRIDGE_PORT)/vcluster/v1/kubeconfig" > "$(INTEGRATION_TMP_DIR)/vcluster.raw.kubeconfig" 2>/dev/null; then \
@@ -458,6 +482,7 @@ integration-test-vcluster: check-tools ## Run push-mode integration test into a 
 	! KUBECONFIG="$(VCLUSTER_KUBECONFIG)" kubectl -n "$(CLUSTER_TARGET_NAMESPACE_2)" get secret "$$PUSH_SECRET_NAME" >/dev/null 2>&1; \
 	echo "integration vcluster push test passed"; \
 	kill $$VCLUSTER_PF_PID >/dev/null 2>&1 || true; \
+	kill $$SOURCE_PF_PID >/dev/null 2>&1 || true; \
 	trap - EXIT
 
 integration-test-vcluster-bridge: check-tools ## Run bridge-mode integration test from a Helm-installed vcluster
@@ -526,6 +551,7 @@ integration-test-vcluster-bridge: check-tools ## Run bridge-mode integration tes
 		--set-string image.tag="$$INTEGRATION_IMAGE_TAG" \
 		--set-string controller.syncMode=source \
 		--set-string controller.sourceNamespace="$$HOST_SOURCE_NAMESPACE" \
+		--set-string controller.bridgeAudience="$(VCLUSTER_BRIDGE_AUDIENCE)" \
 		--set-string controller.bridgeAllowedSubjects="$$INNER_SUBJECT"; \
 	KUBECONFIG="$$HOST_KUBECONFIG_PATH" kubectl -n "$$HOST_SOURCE_NAMESPACE" rollout status deployment/"$$HOST_SOURCE_RELEASE" --timeout=180s; \
 	KUBECONFIG="$$HOST_KUBECONFIG_PATH" kubectl -n "$$HOST_SOURCE_NAMESPACE" port-forward --address 0.0.0.0 service/"$$HOST_SOURCE_RELEASE" "$(VCLUSTER_BRIDGE_PORT)":8080 > "$(INTEGRATION_TMP_DIR)/port-forward-source.log" 2>&1 & \
@@ -540,6 +566,7 @@ integration-test-vcluster-bridge: check-tools ## Run bridge-mode integration tes
 		--set-string image.tag="$$INTEGRATION_IMAGE_TAG" \
 		--set-string controller.syncMode=pull \
 		--set-string controller.sourceProvider=bridge \
+		--set-string controller.bridgeAudience="$(VCLUSTER_BRIDGE_AUDIENCE)" \
 		--set-string controller.sourceNamespace="$$HOST_SOURCE_NAMESPACE" \
 		--set-string controller.targetNamespace="$(CLUSTER_TARGET_NAMESPACE)" \
 		--set-string controller.bridgeBaseURL="http://$$HOST_GATEWAY_IP:$(VCLUSTER_BRIDGE_PORT)" \
@@ -578,6 +605,7 @@ integration-test-vcluster-bridge: check-tools ## Run bridge-mode integration tes
 		--set-string controller.syncMode=source \
 		--set-string controller.sourceNamespace="$$HOST_SOURCE_NAMESPACE" \
 		--set-string controller.bridgeTrustIssuers="$$INNER_ISSUER=http://$$HOST_GATEWAY_IP:$(VCLUSTER_OIDC_PORT)" \
+		--set-string controller.bridgeAudience="$(VCLUSTER_BRIDGE_AUDIENCE)" \
 		--set-string controller.bridgeAllowedSubjects="$$INNER_SUBJECT"; \
 	KUBECONFIG="$$HOST_KUBECONFIG_PATH" kubectl -n "$$HOST_SOURCE_NAMESPACE" rollout status deployment/"$$HOST_SOURCE_RELEASE" --timeout=180s; \
 	kill $$SOURCE_PF_PID >/dev/null 2>&1 || true; \
@@ -632,7 +660,7 @@ integration-test-vcluster-bridge: check-tools ## Run bridge-mode integration tes
 	[ "$$vc_user2" = "vclusteruser" ]; \
 	[ "$$vc_pw2" = "vclustersecret" ]; \
 	pw_b64=$$(printf 'vclustersecret2' | base64 | tr -d '\n'); \
-	kubectl -n "$$HOST_SOURCE_NAMESPACE" patch secret "$$PULL_SECRET_NAME" --type merge -p "{\"data\":{\"password\":\"$$pw_b64\"}}"; \
+	KUBECONFIG="$$HOST_KUBECONFIG_PATH" kubectl -n "$$HOST_SOURCE_NAMESPACE" patch secret "$$PULL_SECRET_NAME" --type merge -p "{\"data\":{\"password\":\"$$pw_b64\"}}"; \
 	for i in $$(seq 1 30); do \
 		vc_pw3=$$(KUBECONFIG="$(INTEGRATION_TMP_DIR)/vcluster.assert.kubeconfig" kubectl -n "$(CLUSTER_TARGET_NAMESPACE)" get secret "$$PULL_SECRET_NAME" -o jsonpath='{.data.password}' | base64 -d 2>/dev/null || true); \
 		vc_pw4=$$(KUBECONFIG="$(INTEGRATION_TMP_DIR)/vcluster.assert.kubeconfig" kubectl -n "$(CLUSTER_TARGET_NAMESPACE_2)" get secret "$$PULL_SECRET_NAME" -o jsonpath='{.data.password}' | base64 -d 2>/dev/null || true); \
@@ -645,7 +673,7 @@ integration-test-vcluster-bridge: check-tools ## Run bridge-mode integration tes
 	vc_pw4=$$(KUBECONFIG="$(INTEGRATION_TMP_DIR)/vcluster.assert.kubeconfig" kubectl -n "$(CLUSTER_TARGET_NAMESPACE_2)" get secret "$$PULL_SECRET_NAME" -o jsonpath='{.data.password}' | base64 -d); \
 	[ "$$vc_pw3" = "vclustersecret2" ]; \
 	[ "$$vc_pw4" = "vclustersecret2" ]; \
-	kubectl -n "$$HOST_SOURCE_NAMESPACE" delete secret "$$PULL_SECRET_NAME"; \
+	KUBECONFIG="$$HOST_KUBECONFIG_PATH" kubectl -n "$$HOST_SOURCE_NAMESPACE" delete secret "$$PULL_SECRET_NAME"; \
 	for i in $$(seq 1 30); do \
 		if ! KUBECONFIG="$(INTEGRATION_TMP_DIR)/vcluster.assert.kubeconfig" kubectl -n "$(CLUSTER_TARGET_NAMESPACE)" get secret "$$PULL_SECRET_NAME" >/dev/null 2>&1 && \
 		   ! KUBECONFIG="$(INTEGRATION_TMP_DIR)/vcluster.assert.kubeconfig" kubectl -n "$(CLUSTER_TARGET_NAMESPACE_2)" get secret "$$PULL_SECRET_NAME" >/dev/null 2>&1; then \

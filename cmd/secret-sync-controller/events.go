@@ -4,12 +4,52 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// warningRepeatInterval is below the default event TTL of one hour, so a warning
+// stays visible for as long as the problem exists.
+const warningRepeatInterval = 30 * time.Minute
+
+// warningLimiter keeps retries of the same failure from flooding a source with
+// identical events. The zero value is ready to use.
+type warningLimiter struct {
+	mu   sync.Mutex
+	sent map[string]map[string]time.Time
+}
+
+func (l *warningLimiter) allow(sourceKey, warning string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if last, ok := l.sent[sourceKey][warning]; ok && now.Sub(last) < warningRepeatInterval {
+		return false
+	}
+	if l.sent == nil {
+		l.sent = map[string]map[string]time.Time{}
+	}
+	if l.sent[sourceKey] == nil {
+		l.sent[sourceKey] = map[string]time.Time{}
+	}
+	l.sent[sourceKey][warning] = now
+	return true
+}
+
+// reset forgets a source once it synced or is gone, so a new failure is reported
+// right away.
+func (l *warningLimiter) reset(sourceKey string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.sent, sourceKey)
+}
+
 func (c *controller) emitWarningEvent(ctx context.Context, src *corev1.Secret, reason, message string) {
+	if !c.warnings.allow(sourceKey(src), reason+"\n"+message, time.Now()) {
+		return
+	}
 	c.emitEvent(ctx, src, corev1.EventTypeWarning, reason, message)
 }
 

@@ -22,9 +22,20 @@ import (
 type Verifier struct {
 	issuerMap       map[string][]string
 	allowedSubjects map[string]struct{}
+	parserOptions   []jwt.ParserOption
 	keys            map[string]map[string]interface{}
 	mu              sync.RWMutex
 	refreshMu       sync.Mutex
+	lastRefresh     map[string]refreshResult
+}
+
+// minRefreshInterval limits how often requests with an unknown key ID, which
+// anyone can send, trigger calls to the issuer.
+const minRefreshInterval = 10 * time.Second
+
+type refreshResult struct {
+	at  time.Time
+	err error
 }
 
 type OpenIDConfig struct {
@@ -46,7 +57,9 @@ type JWKS struct {
 	Keys []JWK `json:"keys"`
 }
 
-func NewVerifier(issuerMappings []string, allowedSubjects map[string]struct{}) (*Verifier, error) {
+// NewVerifier returns a verifier for tokens of the given issuers. Empty
+// allowedSubjects accepts any subject, an empty audience any audience.
+func NewVerifier(issuerMappings []string, allowedSubjects map[string]struct{}, audience string) (*Verifier, error) {
 	if len(issuerMappings) == 0 {
 		return nil, errors.New("at least one issuer mapping is required")
 	}
@@ -60,10 +73,20 @@ func NewVerifier(issuerMappings []string, allowedSubjects map[string]struct{}) (
 		issuerMap[issuer] = append(issuerMap[issuer], discoveryURL)
 	}
 
+	parserOptions := []jwt.ParserOption{
+		jwt.WithValidMethods([]string{"RS256", "ES256", "ES384", "ES512"}),
+		jwt.WithExpirationRequired(),
+	}
+	if audience != "" {
+		parserOptions = append(parserOptions, jwt.WithAudience(audience))
+	}
+
 	return &Verifier{
+		parserOptions:   parserOptions,
 		issuerMap:       issuerMap,
 		allowedSubjects: allowedSubjects,
 		keys:            map[string]map[string]interface{}{},
+		lastRefresh:     map[string]refreshResult{},
 	}, nil
 }
 
@@ -104,8 +127,7 @@ func (v *Verifier) AuthenticateRequest(r *http.Request) (*jwt.RegisteredClaims, 
 		tokenString,
 		claims,
 		v.keyFunc,
-		jwt.WithValidMethods([]string{"RS256", "ES256", "ES384", "ES512"}),
-		jwt.WithExpirationRequired(),
+		v.parserOptions...,
 	)
 	if err != nil {
 		return nil, err
@@ -136,28 +158,44 @@ func (v *Verifier) keyFunc(token *jwt.Token) (interface{}, error) {
 	if !ok || strings.TrimSpace(kid) == "" {
 		return nil, errors.New("missing kid in token header")
 	}
-	v.mu.RLock()
-	key := v.keys[claims.Issuer][kid]
-	v.mu.RUnlock()
-	if key != nil {
+	if key := v.cachedKey(claims.Issuer, kid); key != nil {
 		return key, nil
 	}
-	if err := v.refreshKeys(claims.Issuer); err != nil {
-		return nil, err
-	}
-	v.mu.RLock()
-	key = v.keys[claims.Issuer][kid]
-	v.mu.RUnlock()
-	if key == nil {
-		return nil, fmt.Errorf("key not found for issuer %q kid %q", claims.Issuer, kid)
-	}
-	return key, nil
+	return v.fetchKey(claims.Issuer, kid)
 }
 
-func (v *Verifier) refreshKeys(issuer string) error {
+func (v *Verifier) cachedKey(issuer, kid string) interface{} {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.keys[issuer][kid]
+}
+
+// fetchKey refreshes the issuer's keys, at most once per minRefreshInterval, and
+// returns the requested one.
+func (v *Verifier) fetchKey(issuer, kid string) (interface{}, error) {
 	v.refreshMu.Lock()
 	defer v.refreshMu.Unlock()
 
+	// Another request may have refreshed while this one waited for the lock.
+	if key := v.cachedKey(issuer, kid); key != nil {
+		return key, nil
+	}
+	last, ok := v.lastRefresh[issuer]
+	if !ok || time.Since(last.at) >= minRefreshInterval {
+		err := v.refreshKeys(issuer)
+		last = refreshResult{at: time.Now(), err: err}
+		v.lastRefresh[issuer] = last
+	}
+	if last.err != nil {
+		return nil, last.err
+	}
+	if key := v.cachedKey(issuer, kid); key != nil {
+		return key, nil
+	}
+	return nil, fmt.Errorf("key not found for issuer %q kid %q", issuer, kid)
+}
+
+func (v *Verifier) refreshKeys(issuer string) error {
 	discoveryURLs, ok := v.issuerMap[issuer]
 	if !ok {
 		return fmt.Errorf("unknown issuer %q", issuer)
@@ -294,15 +332,16 @@ func parseECPublicKey(crv, xStr, yStr string) (*ecdsa.PublicKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	key := &ecdsa.PublicKey{
-		Curve: curve,
-		X:     new(big.Int).SetBytes(xBytes),
-		Y:     new(big.Int).SetBytes(yBytes),
+	size := (curve.Params().BitSize + 7) / 8
+	if len(xBytes) > size || len(yBytes) > size {
+		return nil, errors.New("EC coordinates are too long for the selected curve")
 	}
-	if !curve.IsOnCurve(key.X, key.Y) {
-		return nil, errors.New("EC coordinates are not on the selected curve")
-	}
-	return key, nil
+	// Uncompressed point: 0x04 || X || Y, each left-padded to the field size.
+	point := make([]byte, 1+2*size)
+	point[0] = 4
+	copy(point[1+size-len(xBytes):], xBytes)
+	copy(point[1+2*size-len(yBytes):], yBytes)
+	return ecdsa.ParseUncompressedPublicKey(curve, point)
 }
 
 func validateAbsoluteHTTPURL(name, raw string) error {
