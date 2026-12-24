@@ -199,15 +199,28 @@ func validateNamespace(name, namespace string) error {
 	return nil
 }
 
+// The client-go default of 5 requests per second lets a rotated Secret wait for
+// minutes behind a resync of a few hundred others.
+const (
+	clientQPS   = 50
+	clientBurst = 100
+)
+
 // loadConfig loads kubeconfig, or the in-cluster config when it is empty.
 func loadConfig(kubeconfig string) (*rest.Config, error) {
 	if kubeconfig != "" {
-		return clientcmd.BuildConfigFromFlags("", kubeconfig)
+		cfg, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
+		if err != nil {
+			return nil, err
+		}
+		cfg.QPS, cfg.Burst = clientQPS, clientBurst
+		return cfg, nil
 	}
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
 		return nil, fmt.Errorf("no kubeconfig provided and in-cluster config failed (set LOCAL_KUBECONFIG to run outside a cluster): %w", err)
 	}
+	cfg.QPS, cfg.Burst = clientQPS, clientBurst
 	return cfg, nil
 }
 
@@ -227,6 +240,8 @@ func loadHostPullConfig(hostAPIServer, tokenFile, caFile string) (*rest.Config, 
 
 	return &rest.Config{
 		Host:            hostAPIServer,
+		QPS:             clientQPS,
+		Burst:           clientBurst,
 		BearerToken:     token,
 		BearerTokenFile: tokenFile,
 		TLSClientConfig: rest.TLSClientConfig{

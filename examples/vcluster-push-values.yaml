@@ -1,0 +1,9 @@
+# Values for a secret-sync-controller that runs next to a vcluster named "team-a"
+# in the host namespace "team-a" and pushes Secrets from that namespace into it.
+fullnameOverride: secret-sync-team-a
+controller:
+  sourceNamespace: team-a
+  hostKubeconfigSecret:
+    name: vc-team-a
+rbac:
+  namespaced: true # only read access to the host namespace

@@ -30,7 +30,14 @@ controller:
   logReconcileActions: false
   kubeconfigSecretName: ""
   kubeconfigSecretKey: config
+  # Kubeconfig of the other cluster: the target in push mode, the source in pull
+  # mode. Name a Secret in the release namespace to have it mounted, or mount a
+  # file with extraVolumes and set its path in hostKubeconfig.
+  hostKubeconfigSecret:
+    name: ""
+    key: config
   hostKubeconfig: ""
+  # Push: empty means all namespaces. Pull: required. Source: release namespace.
   sourceNamespace: ""
   targetNamespace: ""
   hostAPIServer: ""
@@ -52,9 +59,11 @@ controller:
   oidcProxyBaseURL: ""
   defaultDeletePolicy: delete
   pullNamespaceIsolation: false
+  # JSON array of the only targets that may be written, for example
+  # [{"kind":"cluster","namespace":"shared-runtime"}]. Recommended in push mode.
   allowedSyncTargets: ""
-  # How often all sources are re-checked, which restores targets that were
-  # changed or deleted. "0" disables it. Not used with sourceProvider=bridge.
+  # How often all sources are re-checked, as a safety net next to the watches. "0"
+  # disables it. Not used with sourceProvider=bridge.
   resyncInterval: 10m
   # Marks copies made by this installation, so orphans can be cleaned up at
   # startup. Defaults to the UID of the ServiceAccount. If you set it, it must be
@@ -89,12 +98,25 @@ securityContext:
   capabilities:
     drop: ["ALL"]
 
-resources: {}
+resources:
+  requests:
+    cpu: 10m
+    memory: 64Mi
+
 service:
   enabled: true
   type: ClusterIP
   port: 8080
   publishNotReadyAddresses: true
+
+# Needs the Prometheus Operator.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  labels: {}
+
+# The default path "/" also exposes /metrics and /status. Use /bridge and
+# /vcluster to expose only the protected endpoints.
 ingress:
   enabled: false
   className: ""

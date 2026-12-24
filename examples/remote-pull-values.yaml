@@ -1,0 +1,8 @@
+# Values for a secret-sync-controller that reads from another cluster. The Secret
+# source-kubeconfig holds the kubeconfig of the ServiceAccount in remote-reader.yaml.
+controller:
+  syncMode: pull
+  sourceNamespace: shared
+  targetNamespace: app
+  hostKubeconfigSecret:
+    name: source-kubeconfig

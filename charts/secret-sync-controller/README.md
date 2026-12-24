@@ -1,36 +1,6 @@
 # secret-sync-controller chart
 
-Install:
-
-```bash
-helm upgrade --install secret-sync-controller \
-  ./charts/secret-sync-controller \
-  --namespace secret-sync-system \
-  --create-namespace
-```
-
-Example values override:
-
-```yaml
-image:
-  repository: docker.io/obegron/secret-sync-controller
-  tag: "" # defaults to chart appVersion
-
-controller:
-  syncMode: push
-  sourceProvider: kubernetes
-  kubeconfigSecretName: ""
-  kubeconfigSecretKey: config
-  hostKubeconfig: ""
-  sourceNamespace: tenant-host-ns
-  defaultDeletePolicy: delete
-  pullNamespaceIsolation: false
-  allowedSyncTargets: '[{"kind":"cluster","namespace":"shared-runtime"}]'
-
-extraEnv: []
-extraVolumes: []
-extraVolumeMounts: []
-```
+See the [project README](../../README.md) for how the controller works and [setups](../../docs/setups.md) for complete examples. All values are described in [values.yaml](values.yaml). Unknown keys under `controller` and impossible combinations are rejected at install time.
 
 Render:
 

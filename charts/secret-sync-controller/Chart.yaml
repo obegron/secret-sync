@@ -1,6 +1,13 @@
 apiVersion: v2
 name: secret-sync-controller
-description: Sync selected host-cluster secrets to one or many targets.
+description: Sync selected Kubernetes Secrets to other namespaces and clusters.
 type: application
-version: 0.5.0
-appVersion: "0.5.0"
+version: 0.6.0
+appVersion: "0.6.0"
+home: https://github.com/obegron/secret-sync
+sources:
+  - https://github.com/obegron/secret-sync
+keywords:
+  - secrets
+  - sync
+  - vcluster

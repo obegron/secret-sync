@@ -130,6 +130,17 @@ func (t *sourceTracker) forgetTargets(src *corev1.Secret, targets []syncTarget) 
 // current is nil when the source no longer exists. Calls for the same key must
 // not overlap.
 func (c *controller) syncSource(ctx context.Context, s sourceSync, tracker *sourceTracker, key string, current *corev1.Secret) error {
+	err := c.syncTargets(ctx, s, tracker, key, current)
+	if err != nil {
+		c.failing.add(key)
+		return err
+	}
+	c.failing.remove(key)
+	c.warnings.reset(key)
+	return nil
+}
+
+func (c *controller) syncTargets(ctx context.Context, s sourceSync, tracker *sourceTracker, key string, current *corev1.Secret) error {
 	if !syncEnabled(current) {
 		last, targets := tracker.get(key)
 		if last == nil {
@@ -142,7 +153,6 @@ func (c *controller) syncSource(ctx context.Context, s sourceSync, tracker *sour
 			return err
 		}
 		tracker.forget(key)
-		c.warnings.reset(key)
 		return nil
 	}
 
@@ -157,9 +167,6 @@ func (c *controller) syncSource(ctx context.Context, s sourceSync, tracker *sour
 		c.metrics.deleteErrors.Add(1)
 		c.recordError(s.mode + "_delete_failed")
 		errs = append(errs, err)
-	}
-	if len(errs) == 0 {
-		c.warnings.reset(key)
 	}
 	return joinErrors(errs)
 }

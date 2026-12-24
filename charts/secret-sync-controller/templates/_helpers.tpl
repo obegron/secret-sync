@@ -32,6 +32,29 @@
 {{- end -}}
 {{- end -}}
 
+{{/* Fail at install time instead of in a crash loop. */}}
+{{- define "secret-sync-controller.validate" -}}
+{{- $c := .Values.controller -}}
+{{- if and (eq $c.syncMode "pull") (not $c.sourceNamespace) -}}
+{{- fail "controller.sourceNamespace is required when controller.syncMode=pull" -}}
+{{- end -}}
+{{- if and (eq $c.sourceProvider "bridge") (ne $c.syncMode "pull") -}}
+{{- fail "controller.sourceProvider=bridge requires controller.syncMode=pull" -}}
+{{- end -}}
+{{- if and (eq $c.sourceProvider "bridge") (not $c.bridgeBaseURL) -}}
+{{- fail "controller.bridgeBaseURL is required when controller.sourceProvider=bridge" -}}
+{{- end -}}
+{{- if and (eq $c.syncMode "source") $c.bridgeTrustIssuers (not $c.bridgeAllowedSubjects) -}}
+{{- fail "controller.bridgeAllowedSubjects is required with controller.bridgeTrustIssuers" -}}
+{{- end -}}
+{{- if and $c.hostKubeconfig $c.hostKubeconfigSecret.name -}}
+{{- fail "set either controller.hostKubeconfig or controller.hostKubeconfigSecret.name, not both" -}}
+{{- end -}}
+{{- if and (ne $c.syncMode "source") (gt (int .Values.replicaCount) 1) -}}
+{{- fail "replicaCount must be at most 1 in push and pull mode; there is no leader election" -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Whether to mount a ServiceAccount token with the bridge audience. */}}
 {{- define "secret-sync-controller.bridgeToken" -}}
 {{- if and (eq .Values.controller.sourceProvider "bridge") .Values.controller.bridgeAudience -}}true{{- end -}}

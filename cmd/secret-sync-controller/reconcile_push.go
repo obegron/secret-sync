@@ -30,7 +30,11 @@ func (c *controller) reconcile(ctx context.Context, src *corev1.Secret) error {
 
 	var errs []error
 	for _, target := range targets {
-		if targetErr := c.validateTargetForSource(src, target); targetErr != nil {
+		targetErr := c.validateTargetForSource(src, target)
+		if targetErr == nil {
+			targetErr = c.checkProtectedNamespace(target)
+		}
+		if targetErr != nil {
 			c.logVerbosef("block target source=%s/%s target=%s: %v", src.Namespace, src.Name, target.ID(), targetErr)
 			c.emitWarningEvent(ctx, src, eventReasonTargetBlocked, targetErr.Error())
 			errs = append(errs, permanentError{targetErr})

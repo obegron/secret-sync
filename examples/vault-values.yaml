@@ -1,0 +1,9 @@
+# Values for secret-sync-controller when an operator writes to vault-secrets.
+controller:
+  sourceNamespace: vault-secrets
+  allowedSyncTargets: |
+    [
+      {"kind": "cluster", "namespace": "team-1"},
+      {"kind": "cluster", "namespace": "team-2"},
+      {"kind": "cluster", "namespace": "team-3"}
+    ]

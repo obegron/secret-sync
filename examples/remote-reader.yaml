@@ -1,0 +1,37 @@
+# Apply in the source namespace of the cluster that a remote pull controller reads from.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: secret-sync-reader
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: secret-sync-reader-token
+  annotations:
+    kubernetes.io/service-account.name: secret-sync-reader
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: secret-sync-reader
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: secret-sync-reader
+subjects:
+  - kind: ServiceAccount
+    name: secret-sync-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: secret-sync-reader

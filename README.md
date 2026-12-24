@@ -1,23 +1,32 @@
 # secret-sync-controller
 
-Secret sync controller with three explicit runtime modes:
+Copies selected Kubernetes Secrets to other namespaces and clusters, and keeps the copies up to date.
 
-- `push`: host-cluster source -> host-cluster target namespaces
-- `pull`: host-cluster source -> local namespace in the cluster where the agent runs (vcluster pattern)
-- `source`: expose selected source Secrets and an optional kubeconfig through authenticated HTTP endpoints
+Typical uses:
+
+- **Fan out Secrets from Vault or another secret manager.** An operator writes Secrets to one namespace with one identity, and this controller copies them to the namespaces that need them. See [Vault fan-out](docs/setups.md#fan-out-from-vault).
+- **Give a vcluster its Secrets.** The host pushes into the vcluster, or the vcluster pulls. When a vcluster is recreated, its Secrets come back without another login to the secret manager. See [Push into a vcluster](docs/setups.md#push-into-a-vcluster).
+- **Share a Secret between namespaces**, such as a registry credential or a wildcard certificate.
+
+| Mode | Runs in | Reads from | Writes to |
+| --- | --- | --- | --- |
+| `push` (default) | source cluster | its own cluster | its own cluster, or the one in `HOST_KUBECONFIG` |
+| `pull` | target cluster | the cluster in `HOST_KUBECONFIG`, or a `source` endpoint | its own cluster |
+| `source` | source cluster | its own cluster | nothing; serves Secrets over HTTP to `pull` controllers |
 
 ## Quick start
 
-Install the controller (push mode, same cluster):
-
 ```bash
 helm upgrade --install secret-sync-controller \
-  ./charts/secret-sync-controller \
+  https://github.com/obegron/secret-sync/releases/download/v0.6.0/secret-sync-controller-0.6.0.tgz \
   --namespace secret-sync-system \
-  --create-namespace
+  --create-namespace \
+  --set-json 'controller.allowedSyncTargets="[{\"kind\":\"cluster\",\"namespace\":\"shared-runtime\"}]"'
 ```
 
-Opt a Secret in and choose where it goes. The target namespace must exist:
+`allowedSyncTargets` lists the only namespaces that may be written. See [Security](#security) before leaving it out.
+
+Opt a Secret in and choose where it goes:
 
 ```bash
 kubectl create namespace shared-runtime
@@ -34,6 +43,8 @@ If the copy does not appear, look at the events on the source Secret:
 ```bash
 kubectl -n default get events --field-selector involvedObject.name=db-credentials
 ```
+
+More setups, including vcluster, Vault and remote clusters: [docs/setups.md](docs/setups.md).
 
 ## Source Secret contract
 
@@ -60,33 +71,6 @@ Optional annotation:
 
 - `obegron.github.io/delete-policy=delete|retain` (default from `DEFAULT_DELETE_POLICY`)
 
-## Runtime configuration
-
-- `SYNC_MODE` (`push`, `pull`, or `source`; default `push`)
-- `SOURCE_PROVIDER` (`kubernetes` or `bridge`; default `kubernetes`, with `bridge` used by pull mode)
-- `HOST_KUBECONFIG` (optional; the target cluster in `push` mode, the source cluster in `pull` and `source` mode)
-- `LOCAL_KUBECONFIG` (optional; used instead of the in-cluster config, for running outside a cluster)
-- `POD_NAMESPACE` (set by Downward API in manifests/chart)
-- `SOURCE_NAMESPACE` (`push`: empty means all namespaces; `pull`: required; `source`: defaults to `POD_NAMESPACE`)
-- `TARGET_NAMESPACE` (used by `pull` mode; if unset, defaults to `POD_NAMESPACE`)
-- `HOST_API_SERVER` (used by `pull` mode when `HOST_KUBECONFIG` is not set; if empty, falls back to in-cluster host API config)
-- `HOST_TOKEN_FILE` (used by `pull` mode, default serviceaccount token path; token is re-read by client-go for rotation)
-- `HOST_CA_FILE` (used by `pull` mode, default serviceaccount CA path)
-- `DEFAULT_DELETE_POLICY` (`delete` or `retain`, default `delete`)
-- `PULL_NAMESPACE_ISOLATION` (`true|false`, default `false`; pull mode only)
-- `ALLOWED_SYNC_TARGETS` (optional JSON array allowlist; applies to push targets and pull targets)
-- `RESYNC_INTERVAL` (default `10m`, `0` disables; how often all sources are re-checked so changed or deleted targets are restored; bridge-backed pull uses `BRIDGE_POLL_INTERVAL` instead)
-- `INSTANCE_ID` (optional; marks copies made by this installation, defaults to the UID of the pod's ServiceAccount; must be unique among installations that write to the same cluster)
-- `METRICS_BIND_ADDRESS` (default `:8080`; serves `/healthz`, `/readyz`, `/version`, `/status`, `/metrics`)
-- `LOG_VERBOSE` (default `false`; opt-in troubleshooting logs for invalid annotations, blocked targets, policy fallback, and unchanged syncs)
-- `LOG_RECONCILE_ACTIONS` (default `false`; logs successful create, update, recreate, and delete actions)
-- `BRIDGE_BASE_URL`, `BRIDGE_TOKEN_FILE`, `BRIDGE_CA_FILE`, `BRIDGE_POLL_INTERVAL` (bridge-backed pull configuration)
-- `BRIDGE_TRUST_ISSUERS` (comma-separated `issuer` or `issuer=discovery-url` entries trusted by the protected source endpoints)
-- `BRIDGE_ALLOWED_SUBJECTS` (comma-separated token subjects; required with `BRIDGE_TRUST_ISSUERS`, `*` allows every subject of the trusted issuers)
-- `BRIDGE_AUDIENCE` (recommended in `source` mode; tokens must carry this audience, so tokens issued for other services are rejected)
-- `OIDC_PROXY_ENABLED`, `OIDC_PROXY_BASE_URL` (optional Kubernetes OIDC discovery/JWKS proxy)
-- `KUBECONFIG_SECRET_NAME`, `KUBECONFIG_SECRET_KEY` (optional protected kubeconfig endpoint in source mode)
-
 ## Sync behavior
 
 - Copies secret `type`, `data`, and `immutable`
@@ -104,12 +88,13 @@ Optional annotation:
   - the `secret-sync-enabled` label is removed or no longer `true`
   - a target is removed from the `secret-sync-targets` annotation
 - The same applies to changes made while the controller was down; they are handled at startup
+- Copies that are deleted or edited by others, including through a deleted namespace or a recreated cluster, are restored as soon as the namespace exists
 - An invalid or missing required annotation never deletes existing copies
 - Immutable targets, and targets whose `type` changed, are deleted and recreated
 
 Limitations:
 
-- Cleanup at startup only covers copies that carry the label of the same installation and whose source is in the watched namespace. It skips copies orphaned before 0.5.0, and copies left behind after reinstalling with a new ServiceAccount or pointing the controller at another cluster. With `HOST_KUBECONFIG` in push mode it also needs permission to list Secrets in all namespaces of the target cluster. This lists all copies with their source:
+- Cleanup at startup only covers copies that carry the label of the same installation and whose source is in the watched namespace. It skips copies orphaned before 0.5.0, and copies left behind after reinstalling with a new ServiceAccount or pointing the controller at another cluster. With `HOST_KUBECONFIG` in push mode it also needs permission to list Secrets in all namespaces of the target cluster, and to watch them for repairing copies right away. This lists all copies with their source:
 
   ```bash
   kubectl get secrets -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\t"}{.metadata.annotations.obegron\.github\.io/source}{"\n"}{end}' | awk -F'\t' '$2'
@@ -117,91 +102,65 @@ Limitations:
 
 - There is no leader election; run one replica in `push` and `pull` mode
 
-## Runtime modes
+## Security
 
-- `push`: watches source Secrets and syncs to `kind=cluster` targets only
-- Kubernetes-backed push and pull reconciliation uses a rate-limited workqueue, so transient failures are retried; errors that need a config or annotation change are reported once and rechecked on the next change or resync
-- `pull`: watches source Secrets and mirrors into local-cluster target namespaces
-  - if `secret-sync-targets` annotation is set on source Secret, pull mode uses those `kind=cluster` target namespaces in the local cluster
-  - `TARGET_NAMESPACE` remains the fallback when annotation is not set
-- `source`: serves enabled Secrets from `SOURCE_NAMESPACE` at `GET /bridge/v1/secrets` and can serve a configured kubeconfig at `GET /vcluster/v1/kubeconfig`
+- **Set `ALLOWED_SYNC_TARGETS` in push mode.** The controller writes with its own permissions, not those of the person who annotated the Secret. Without the list, anyone who can edit Secrets in a source namespace can create Secrets in every namespace except `kube-*`. Existing Secrets that the controller did not create are never overwritten.
+- **Set `SOURCE_NAMESPACE`** when all sources live in one namespace. The rest of the cluster is then not watched.
+- **`kube-*` namespaces are blocked** as targets unless they are listed in `ALLOWED_SYNC_TARGETS`, or are the configured `TARGET_NAMESPACE` in pull mode.
+- **The default ClusterRole can read and write all Secrets.** With `rbac.namespaced=true` the controller only reads one namespace, which is enough when it pushes to another cluster.
+- **The source endpoints serve every enabled Secret** in `SOURCE_NAMESPACE` to every allowed subject. Set `BRIDGE_ALLOWED_SUBJECTS` and `BRIDGE_AUDIENCE`, and put TLS in front of them: the controller itself speaks plain HTTP.
+- `PULL_NAMESPACE_ISOLATION=true` limits pull mode to the pod's own namespace.
 
-## Security modes
+## Operations
 
-Namespace isolation mode (`PULL_NAMESPACE_ISOLATION=true`):
+- **Run one replica in push and pull mode.** There is no leader election. While the pod is down, existing copies keep working and changes are picked up at the next start.
+- **Failures** appear as events on the source Secret, in the log, and in `secret_sync_failing_sources`. Failed Secrets are retried at most one minute apart. An event for the same problem is repeated every 30 minutes.
+- **Credential rotation:** the controller restarts itself when the file behind `HOST_KUBECONFIG`, `HOST_CA_FILE` or `BRIDGE_CA_FILE` changes. Token files are re-read while running.
+- **Throughput:** about 1,000 new copies in 30 seconds, using about 20 MB of memory with small Secrets.
+- **Uninstalling keeps all copies.** To remove them, delete or unlabel the sources first.
+- **Endpoints on port 8080:** `/healthz`, `/readyz`, `/version`, `/status`, `/metrics`. The chart can create a ServiceMonitor with `serviceMonitor.enabled=true`.
 
-- intended for pull mode
-- scopes source to pod namespace when `SOURCE_NAMESPACE` is unset
+Suggested alerts:
 
-Platform mode (`PULL_NAMESPACE_ISOLATION=false`):
-
-- set `SOURCE_NAMESPACE` and/or `ALLOWED_SYNC_TARGETS` to constrain blast radius
-
-## Development
-
-```bash
-make help        # list all targets
-make check       # formatting, go.mod, vet and unit tests
-make helm-lint
-make run LOCAL_KUBECONFIG=~/.kube/config
+```yaml
+- alert: SecretSyncFailing
+  expr: secret_sync_failing_sources > 0
+  for: 15m
+- alert: SecretSyncDown
+  expr: absent(secret_sync_ready == 1)
+  for: 15m
+- alert: SecretSyncBridgeUnreachable # bridge-backed pull only
+  expr: increase(secret_sync_bridge_poll_error_total[15m]) > 0 and increase(secret_sync_bridge_poll_success_total[15m]) == 0
 ```
 
-`make run` syncs Secrets in the current context of that kubeconfig, so point it at a test cluster.
+## Configuration reference
 
-## Build and release
+The chart has a value for each of these under `controller`; see [values.yaml](charts/secret-sync-controller/values.yaml).
 
-```bash
-make show-version
-make set-version VERSION=x.y.z
-make docker-build
-make docker-push
-```
-
-`set-version` updates:
-
-- `VERSION`
-- `charts/secret-sync-controller/Chart.yaml` `version`
-- `charts/secret-sync-controller/Chart.yaml` `appVersion`
-
-Run container vulnerability scan:
-
-```bash
-make scan-image
-```
-
-## Local integration test
-
-```bash
-make integration-test
-make integration-test-pull
-make integration-test-vcluster
-make integration-test-vcluster-bridge
-make integration-test-collision
-make integration-down
-```
-
-## Deploy
-
-```bash
-helm upgrade --install secret-sync-controller \
-  ./charts/secret-sync-controller \
-  --namespace secret-sync-system \
-  --create-namespace
-```
-
-## OIDC helper
-
-`cmd/oidc-helper` provides an OIDC discovery/JWKS endpoint in two modes:
-
-- `OIDC_MODE=proxy`: proxies Kubernetes `/.well-known/openid-configuration` and `/openid/v1/jwks`, rewriting `jwks_uri` to `ENVIRONMENT_BASE_URL`.
-- `OIDC_MODE=static`: serves static OIDC config/JWKS from file or inline JSON (useful for integration tests without live upstream).
-
-Build/run:
-
-```bash
-make build-oidc-helper
-make run-oidc-helper
-```
+- `SYNC_MODE` (`push`, `pull`, or `source`; default `push`)
+- `SOURCE_PROVIDER` (`kubernetes` or `bridge`; default `kubernetes`, with `bridge` used by pull mode)
+- `HOST_KUBECONFIG` (optional; the target cluster in `push` mode, the source cluster in `pull` and `source` mode)
+- `LOCAL_KUBECONFIG` (optional; used instead of the in-cluster config, for running outside a cluster)
+- `POD_NAMESPACE` (set by Downward API in manifests/chart)
+- `SOURCE_NAMESPACE` (`push`: empty means all namespaces; `pull`: required; `source`: defaults to `POD_NAMESPACE`)
+- `TARGET_NAMESPACE` (used by `pull` mode; if unset, defaults to `POD_NAMESPACE`)
+- `HOST_API_SERVER` (used by `pull` mode when `HOST_KUBECONFIG` is not set; if empty, falls back to in-cluster host API config)
+- `HOST_TOKEN_FILE` (used by `pull` mode, default serviceaccount token path; token is re-read by client-go for rotation)
+- `HOST_CA_FILE` (used by `pull` mode, default serviceaccount CA path)
+- `DEFAULT_DELETE_POLICY` (`delete` or `retain`, default `delete`)
+- `PULL_NAMESPACE_ISOLATION` (`true|false`, default `false`; pull mode only)
+- `ALLOWED_SYNC_TARGETS` (optional JSON array allowlist; applies to push targets and pull targets)
+- `RESYNC_INTERVAL` (default `10m`, `0` disables; how often all sources are re-checked, as a safety net; bridge-backed pull uses `BRIDGE_POLL_INTERVAL` instead)
+- `INSTANCE_ID` (optional; marks copies made by this installation, defaults to the UID of the pod's ServiceAccount; must be unique among installations that write to the same cluster)
+- `METRICS_BIND_ADDRESS` (default `:8080`; serves `/healthz`, `/readyz`, `/version`, `/status`, `/metrics`)
+- `LOG_VERBOSE` (default `false`; opt-in troubleshooting logs for invalid annotations, blocked targets, policy fallback, and unchanged syncs)
+- `LOG_RECONCILE_ACTIONS` (default `false`; logs successful create, update, recreate, and delete actions)
+- `BRIDGE_BASE_URL`, `BRIDGE_TOKEN_FILE`, `BRIDGE_CA_FILE`, `BRIDGE_POLL_INTERVAL` (bridge-backed pull configuration)
+- `BRIDGE_TRUST_ISSUERS` (comma-separated `issuer` or `issuer=discovery-url` entries trusted by the protected source endpoints)
+- `BRIDGE_ALLOWED_SUBJECTS` (comma-separated token subjects; required with `BRIDGE_TRUST_ISSUERS`, `*` allows every subject of the trusted issuers)
+- `BRIDGE_AUDIENCE` (recommended in `source` mode; tokens must carry this audience, so tokens issued for other services are rejected)
+- `OIDC_PROXY_ENABLED`, `OIDC_PROXY_BASE_URL` (optional Kubernetes OIDC discovery/JWKS proxy)
+- `KUBECONFIG_SECRET_NAME`, `KUBECONFIG_SECRET_KEY` (optional protected kubeconfig endpoint in source mode)
 
 ## Kubeconfig endpoint
 
@@ -225,131 +184,9 @@ Helm values:
 --set-string controller.kubeconfigSecretName=vc-secret-sync-vcluster
 ```
 
-## Helm-only vcluster integration
+## Development
 
-`make integration-test-vcluster` is now the default `vcluster` integration flow.
-
-It creates a `vcluster` via the official Helm chart and deploys two host-side `secret-sync-controller` instances in `secret-sync-vcluster`:
-
-- `secret-sync-source`
-  - runs in `source` mode
-  - exposes `GET /vcluster/v1/kubeconfig`
-  - serves the kubeconfig from `vc-<release>`
-  - protects access with OIDC/JWT
-- `secret-sync-controller`
-  - runs in `push` mode
-  - reads source secrets from `secret-sync-vcluster`
-  - uses the retrieved kubeconfig to push into the `vcluster`
-
-The automated target uses this flow:
-
-- source secret on the host cluster in `secret-sync-vcluster`
-- kubeconfig fetched from `secret-sync-source` over the protected endpoint
-- target secret pushed into the `vcluster` in `shared-runtime` and `shared-runtime-2`
-
-The bridge-based pull flow is still available separately:
-
-```bash
-make integration-test-vcluster-bridge
-```
-
-## Manual vcluster test
-
-Start from the working default setup:
-
-```bash
-make integration-test-vcluster
-```
-
-That target creates:
-
-- the k3d cluster
-- the Helm-installed `vcluster`
-- the host-side `secret-sync-source` release
-- the host-side `secret-sync-controller` push release
-- `.tmp/integration/vcluster.kubeconfig`
-
-After that, you can manually test the same push flow the automated target uses.
-
-If you want to reconnect to the `vcluster` manually later, re-export the defaults:
-
-```bash
-export VCLUSTER_NAME=secret-sync-vcluster
-export VCLUSTER_NAMESPACE=secret-sync-vcluster
-export VCLUSTER_CONNECT_PORT=18443
-export SOURCE_ENDPOINT_PORT=18082
-export VCLUSTER_KUBECONFIG=.tmp/integration/vcluster.kubeconfig
-export SOURCE_NAMESPACE=secret-sync-vcluster
-export TARGET_NAMESPACE=shared-runtime
-```
-
-1. Reconnect to the `vcluster` API without the `vcluster` CLI:
-
-```bash
-kubectl -n "$VCLUSTER_NAMESPACE" port-forward service/"$VCLUSTER_NAME" "$VCLUSTER_CONNECT_PORT":443
-```
-
-In another shell:
-
-```bash
-kubectl -n "$VCLUSTER_NAMESPACE" get secret "vc-$VCLUSTER_NAME" -o jsonpath='{.data.config}' | base64 -d > .tmp/integration/vcluster.raw.kubeconfig
-sed -E "s#server: https://[^[:space:]]+#server: https://localhost:$VCLUSTER_CONNECT_PORT#" \
-  .tmp/integration/vcluster.raw.kubeconfig > "$VCLUSTER_KUBECONFIG"
-
-KUBECONFIG="$VCLUSTER_KUBECONFIG" kubectl get namespaces
-kubectl -n "$SOURCE_NAMESPACE" get pods
-```
-
-2. Re-open the protected kubeconfig endpoint:
-
-```bash
-kubectl -n "$SOURCE_NAMESPACE" port-forward --address 0.0.0.0 service/secret-sync-source "$SOURCE_ENDPOINT_PORT":8080
-```
-
-3. Optional: verify the kubeconfig endpoint works:
-
-```bash
-SOURCE_TOKEN=$(kubectl -n "$SOURCE_NAMESPACE" create token secret-sync-source --audience secret-sync)
-curl -fsS \
-  -H "Authorization: Bearer $SOURCE_TOKEN" \
-  "http://127.0.0.1:$SOURCE_ENDPOINT_PORT/vcluster/v1/kubeconfig" > .tmp/integration/vcluster.raw.kubeconfig
-```
-
-4. Manual smoke test for host namespace -> `vcluster` push sync:
-
-```bash
-kubectl -n "$SOURCE_NAMESPACE" create secret generic app-db-secret \
-  --from-literal=username=appuser \
-  --from-literal=password=supersecret
-
-kubectl -n "$SOURCE_NAMESPACE" label secret app-db-secret \
-  obegron.github.io/secret-sync-enabled=true
-
-kubectl -n "$SOURCE_NAMESPACE" annotate secret app-db-secret \
-  obegron.github.io/secret-sync-targets="[{\"kind\":\"cluster\",\"namespace\":\"$TARGET_NAMESPACE\"}]" \
-  obegron.github.io/delete-policy=delete
-
-kubectl -n "$SOURCE_NAMESPACE" get secret app-db-secret
-KUBECONFIG="$VCLUSTER_KUBECONFIG" kubectl -n "$TARGET_NAMESPACE" get secret app-db-secret -o yaml
-kubectl -n "$SOURCE_NAMESPACE" get events --field-selector involvedObject.name=app-db-secret
-```
-
-Useful checks:
-
-```bash
-kubectl -n "$SOURCE_NAMESPACE" get pods
-kubectl -n "$SOURCE_NAMESPACE" logs deploy/secret-sync-source
-kubectl -n "$SOURCE_NAMESPACE" logs deploy/secret-sync-controller
-curl -fsS "http://127.0.0.1:$SOURCE_ENDPOINT_PORT/status"
-KUBECONFIG="$VCLUSTER_KUBECONFIG" kubectl -n "$TARGET_NAMESPACE" get secrets
-```
-
-Optional logging flags while troubleshooting:
-
-```bash
---set-string controller.logReconcileActions=true
---set-string controller.logVerbose=true
-```
+See [docs/development.md](docs/development.md).
 
 ## License
 

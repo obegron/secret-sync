@@ -2,6 +2,7 @@
 resume
 /secret-sync-controller
 /oidc-helper
+/dist/
 *.exe
 *.exe~
 *.dll
