@@ -17,6 +17,15 @@ import (
 // syncEnabledSelector keeps Secrets that did not opt in out of the cache.
 const syncEnabledSelector = labelSyncEnabled + "=true"
 
+const syncWorkers = 5
+
+// Failed sources are retried at most this far apart, so that targets fill quickly
+// once a missing namespace or a recreated cluster is available.
+const (
+	retryBaseDelay = 100 * time.Millisecond
+	retryMaxDelay  = time.Minute
+)
+
 func (c *controller) runKubernetesSecretSync(ctx context.Context, client kubernetes.Interface, namespace string, s sourceSync) {
 	factory := informers.NewSharedInformerFactoryWithOptions(
 		client,
@@ -30,7 +39,7 @@ func (c *controller) runKubernetesSecretSync(ctx context.Context, client kuberne
 	// The queue holds only keys, so work for one Secret never runs in parallel
 	// and a delete cannot race with a recreate.
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
-		workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.NewTypedItemExponentialFailureRateLimiter[string](retryBaseDelay, retryMaxDelay),
 		workqueue.TypedRateLimitingQueueConfig[string]{Name: s.mode + "-secrets"},
 	)
 	defer queue.ShutDown()
@@ -69,13 +78,14 @@ func (c *controller) runKubernetesSecretSync(ctx context.Context, client kuberne
 		return
 	}
 
-	for range 2 {
+	for range syncWorkers {
 		go func() {
 			for c.processNextSecretItem(ctx, queue, secretInformer.GetIndexer(), tracker, s) {
 			}
 		}()
 	}
 	c.ready.Store(true)
+	c.watchCopies(ctx, s.targetClient, queue.Add)
 	c.adoptInBackground(ctx, s.targetClient, tracker, queue.Add)
 
 	<-ctx.Done()

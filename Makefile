@@ -18,6 +18,9 @@ TRIVY_SEVERITY ?= HIGH,CRITICAL
 TRIVY_EXIT_CODE ?= 1
 
 INTEGRATION_CLUSTER ?= secret-sync-it
+# Kubernetes version to test against, such as rancher/k3s:v1.37.4-k3s1; empty uses the k3d default.
+K3S_IMAGE ?=
+export K3S_IMAGE
 INTEGRATION_IMAGE ?= secret-sync-controller:it
 INTEGRATION_TMP_DIR ?= .tmp/integration
 INTEGRATION_HELM_DIR ?= $(INTEGRATION_TMP_DIR)/helm
@@ -39,7 +42,7 @@ VCLUSTER_HOST_ACCESS_SECRET ?= secret-sync-host-access
 VCLUSTER_HOST_ACCESS_SA ?= secret-sync-vcluster-host
 VCLUSTER_BRIDGE_AUDIENCE ?= secret-sync
 
-.PHONY: help tidy tidy-check fmt fmt-check vet test test-race check helm-lint build build-oidc-helper docker-build-local docker-build docker-push show-version set-version scan-image run run-oidc-helper clean check-tools integration-up integration-test integration-test-pull integration-test-vcluster integration-test-vcluster-bridge integration-test-collision integration-down
+.PHONY: help tidy tidy-check fmt fmt-check vet test test-race check helm-lint package-chart build build-oidc-helper docker-build-local docker-build docker-push show-version set-version scan-image run run-oidc-helper clean check-tools integration-up integration-test integration-test-pull integration-test-vcluster integration-test-vcluster-bridge integration-test-collision integration-test-vault integration-test-setups-vcluster integration-down
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "; print "Targets:"} /^[a-zA-Z0-9_.-]+:.*## / {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -80,10 +83,22 @@ helm-lint: ## Lint the Helm chart and render its main configurations
 		"--set rbac.namespaced=true" \
 		"--set controller.syncMode=source" \
 		"--set controller.syncMode=pull --set controller.sourceNamespace=a --set controller.targetNamespace=b" \
-		"--set controller.syncMode=pull --set controller.sourceProvider=bridge --set controller.sourceNamespace=a --set controller.bridgeAudience=x" \
+		"--set controller.syncMode=pull --set controller.sourceProvider=bridge --set controller.sourceNamespace=a --set controller.bridgeBaseURL=https://b --set controller.bridgeAudience=x" \
+		"--set controller.hostKubeconfigSecret.name=kc" \
+		"--set serviceMonitor.enabled=true" \
 		"--set ingress.enabled=true"; do \
 		helm template secret-sync-controller $(CHART) --namespace secret-sync-system $$args >/dev/null || exit 1; \
 	done
+	@for args in \
+		"--set controller.syncMode=pull" \
+		"--set controller.syncMode=psuh" \
+		"--set controller.sourceNamepace=typo" \
+		"--set replicaCount=2"; do \
+		! helm template secret-sync-controller $(CHART) $$args >/dev/null 2>&1 || { echo "expected values to be rejected: $$args"; exit 1; }; \
+	done
+
+package-chart: helm-lint ## Package the Helm chart into dist/
+	helm package $(CHART) --destination dist
 
 docker-build-local: ## Build local container image for current architecture
 	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE_NAME):$(VERSION) -t $(IMAGE_NAME):latest .
@@ -102,6 +117,7 @@ set-version: ## Set VERSION and sync chart version/appVersion (usage: make set-v
 	@printf '%s\n' "$(VERSION)" > "$(VERSION_FILE)"
 	@sed -E -i 's/^version: .*/version: $(VERSION)/' charts/secret-sync-controller/Chart.yaml
 	@sed -E -i 's/^appVersion: .*/appVersion: "$(VERSION)"/' charts/secret-sync-controller/Chart.yaml
+	@sed -E -i 's#(releases/download/v)[^/]+(/secret-sync-controller-).*(\.tgz)#\1$(VERSION)\2$(VERSION)\3#' README.md docs/setups.md
 	@echo "Set version to $(VERSION)"
 
 scan-image: docker-build-local ## Scan local container image with Trivy
@@ -137,7 +153,7 @@ integration-up: check-tools ## Create local k3d + controller integration environ
 	INTEGRATION_IMAGE_REPOSITORY=$${INTEGRATION_IMAGE_OVERRIDE%:*}; \
 	INTEGRATION_IMAGE_TAG=$${INTEGRATION_IMAGE_OVERRIDE##*:}; \
 	if ! k3d cluster list | awk 'NR>1 {print $$1}' | grep -qx "$(INTEGRATION_CLUSTER)"; then \
-		k3d cluster create "$(INTEGRATION_CLUSTER)"; \
+		k3d cluster create "$(INTEGRATION_CLUSTER)" $(if $(K3S_IMAGE),--image "$(K3S_IMAGE)"); \
 	fi; \
 	kubectl config use-context "k3d-$(INTEGRATION_CLUSTER)" >/dev/null; \
 	docker build -t "$(INTEGRATION_IMAGE)" .; \
@@ -333,7 +349,7 @@ integration-test-vcluster: check-tools ## Run push-mode integration test into a 
 	HOST_KUBECONFIG_PATH="$(INTEGRATION_TMP_DIR)/host.kubeconfig"; \
 	mkdir -p "$(INTEGRATION_TMP_DIR)" "$(INTEGRATION_HELM_DIR)/cache" "$(INTEGRATION_HELM_DIR)/config" "$(INTEGRATION_HELM_DIR)/data"; \
 	if ! k3d cluster list | awk 'NR>1 {print $$1}' | grep -qx "$(INTEGRATION_CLUSTER)"; then \
-		k3d cluster create "$(INTEGRATION_CLUSTER)"; \
+		k3d cluster create "$(INTEGRATION_CLUSTER)" $(if $(K3S_IMAGE),--image "$(K3S_IMAGE)"); \
 	fi; \
 	k3d kubeconfig get "$(INTEGRATION_CLUSTER)" > "$$HOST_KUBECONFIG_PATH.raw"; \
 	sed 's/0\.0\.0\.0/127.0.0.1/g' "$$HOST_KUBECONFIG_PATH.raw" > "$$HOST_KUBECONFIG_PATH"; \
@@ -493,7 +509,7 @@ integration-test-vcluster-bridge: check-tools ## Run bridge-mode integration tes
 	HOST_KUBECONFIG_PATH="$(INTEGRATION_TMP_DIR)/host.kubeconfig"; \
 	mkdir -p "$(INTEGRATION_TMP_DIR)" "$(INTEGRATION_HELM_DIR)/cache" "$(INTEGRATION_HELM_DIR)/config" "$(INTEGRATION_HELM_DIR)/data"; \
 	if ! k3d cluster list | awk 'NR>1 {print $$1}' | grep -qx "$(INTEGRATION_CLUSTER)"; then \
-		k3d cluster create "$(INTEGRATION_CLUSTER)"; \
+		k3d cluster create "$(INTEGRATION_CLUSTER)" $(if $(K3S_IMAGE),--image "$(K3S_IMAGE)"); \
 	fi; \
 	k3d kubeconfig get "$(INTEGRATION_CLUSTER)" > "$$HOST_KUBECONFIG_PATH.raw"; \
 	sed 's/0\.0\.0\.0/127.0.0.1/g' "$$HOST_KUBECONFIG_PATH.raw" > "$$HOST_KUBECONFIG_PATH"; \
@@ -730,6 +746,12 @@ integration-test-collision: integration-up ## Run push-mode collision test for r
 	reasons_b=$$(kubectl -n "$(SOURCE_NAMESPACE)" get events --field-selector involvedObject.kind=Secret,involvedObject.name="$$SECRET_B" -o jsonpath='{range .items[*]}{.reason}{"\n"}{end}'); \
 	echo "$$reasons_b" | grep -q 'SyncTargetOwnershipConflict'; \
 	echo "integration collision test passed"
+
+integration-test-vault: check-tools ## Test the documented Vault fan-out setup on its own cluster
+	test/setups.sh vault
+
+integration-test-setups-vcluster: check-tools ## Test the documented vcluster and remote pull setups on their own cluster
+	test/setups.sh vcluster
 
 integration-down: check-tools ## Delete integration cluster and temp files
 	@set -euo pipefail; \

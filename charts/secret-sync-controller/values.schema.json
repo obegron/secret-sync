@@ -1,0 +1,191 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "controller": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowedSyncTargets": {
+          "type": "string"
+        },
+        "bridgeAllowedSubjects": {
+          "type": "string"
+        },
+        "bridgeAudience": {
+          "type": "string"
+        },
+        "bridgeBaseURL": {
+          "type": "string"
+        },
+        "bridgeCAFile": {
+          "type": "string"
+        },
+        "bridgePollInterval": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "bridgeTokenFile": {
+          "type": "string"
+        },
+        "bridgeTrustIssuers": {
+          "type": "string"
+        },
+        "defaultDeletePolicy": {
+          "enum": [
+            "delete",
+            "retain"
+          ]
+        },
+        "hostAPIServer": {
+          "type": "string"
+        },
+        "hostCAFile": {
+          "type": "string"
+        },
+        "hostKubeconfig": {
+          "type": "string"
+        },
+        "hostKubeconfigSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            }
+          }
+        },
+        "hostTokenFile": {
+          "type": "string"
+        },
+        "instanceID": {
+          "type": "string"
+        },
+        "kubeconfigSecretKey": {
+          "type": "string"
+        },
+        "kubeconfigSecretName": {
+          "type": "string"
+        },
+        "logReconcileActions": {
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "enum": [
+            true,
+            false,
+            "true",
+            "false"
+          ]
+        },
+        "logVerbose": {
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "enum": [
+            true,
+            false,
+            "true",
+            "false"
+          ]
+        },
+        "metricsBindAddress": {
+          "type": "string"
+        },
+        "oidcProxyBaseURL": {
+          "type": "string"
+        },
+        "oidcProxyEnabled": {
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "enum": [
+            true,
+            false,
+            "true",
+            "false"
+          ]
+        },
+        "pullNamespaceIsolation": {
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "enum": [
+            true,
+            false,
+            "true",
+            "false"
+          ]
+        },
+        "resyncInterval": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "sourceNamespace": {
+          "type": "string"
+        },
+        "sourceProvider": {
+          "enum": [
+            "kubernetes",
+            "bridge"
+          ]
+        },
+        "syncMode": {
+          "enum": [
+            "push",
+            "pull",
+            "source"
+          ]
+        },
+        "targetNamespace": {
+          "type": "string"
+        }
+      }
+    },
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": {
+          "type": "string"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "pullPolicy": {
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
+      }
+    },
+    "rbac": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": {
+          "type": "boolean"
+        },
+        "namespaced": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

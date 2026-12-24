@@ -44,16 +44,28 @@ func (b bridgeSecret) toSecret() *corev1.Secret {
 	}
 }
 
+// bridgeSecretFromCore exposes only the metadata the other side needs. Other
+// annotations may hold sensitive data, such as last-applied-configuration.
 func bridgeSecretFromCore(secret *corev1.Secret) bridgeSecret {
 	return bridgeSecret{
 		Namespace:   secret.Namespace,
 		Name:        secret.Name,
-		Labels:      secret.Labels,
-		Annotations: secret.Annotations,
+		Labels:      onlyKeys(secret.Labels, labelSyncEnabled),
+		Annotations: onlyKeys(secret.Annotations, annSyncTargets, annDeletePolicy),
 		Type:        secret.Type,
 		Data:        secret.Data,
 		Immutable:   secret.Immutable,
 	}
+}
+
+func onlyKeys(values map[string]string, keys ...string) map[string]string {
+	result := map[string]string{}
+	for _, key := range keys {
+		if value, ok := values[key]; ok {
+			result[key] = value
+		}
+	}
+	return result
 }
 
 func (c *controller) runPullBridge(ctx context.Context) {

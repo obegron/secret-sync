@@ -1,3 +1,5 @@
+{{- include "secret-sync-controller.validate" . }}
+{{- $hostKubeconfig := .Values.controller.hostKubeconfigSecret }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -58,7 +60,7 @@ spec:
             - name: KUBECONFIG_SECRET_KEY
               value: {{ .Values.controller.kubeconfigSecretKey | quote }}
             - name: HOST_KUBECONFIG
-              value: {{ .Values.controller.hostKubeconfig | quote }}
+              value: {{ $hostKubeconfig.name | empty | not | ternary (printf "/etc/secret-sync/host/%s" $hostKubeconfig.key) .Values.controller.hostKubeconfig | quote }}
             - name: SOURCE_NAMESPACE
               value: {{ include "secret-sync-controller.sourceNamespace" . | quote }}
             - name: TARGET_NAMESPACE
@@ -123,8 +125,13 @@ spec:
           resources:
 {{ toYaml .Values.resources | indent 12 }}
 {{- $bridgeToken := include "secret-sync-controller.bridgeToken" . }}
-{{- if or $bridgeToken .Values.extraVolumeMounts }}
+{{- if or $bridgeToken $hostKubeconfig.name .Values.extraVolumeMounts }}
           volumeMounts:
+{{- if $hostKubeconfig.name }}
+            - name: host-kubeconfig
+              mountPath: /etc/secret-sync/host
+              readOnly: true
+{{- end }}
 {{- if $bridgeToken }}
             - name: bridge-token
               mountPath: /var/run/secrets/secret-sync
@@ -134,8 +141,13 @@ spec:
 {{ toYaml . | indent 12 }}
 {{- end }}
 {{- end }}
-{{- if or $bridgeToken .Values.extraVolumes }}
+{{- if or $bridgeToken $hostKubeconfig.name .Values.extraVolumes }}
       volumes:
+{{- if $hostKubeconfig.name }}
+        - name: host-kubeconfig
+          secret:
+            secretName: {{ $hostKubeconfig.name | quote }}
+{{- end }}
 {{- if $bridgeToken }}
         - name: bridge-token
           projected:

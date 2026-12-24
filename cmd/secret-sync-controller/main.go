@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os/signal"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -59,6 +60,7 @@ type controller struct {
 	bridgeVerifier   *auth.Verifier
 	instanceID       string
 	warnings         warningLimiter
+	failing          keySet
 	bridgeHTTPClient *http.Client
 	oidcProxyClient  *http.Client
 }
@@ -71,6 +73,7 @@ func main() {
 		log.Fatal(err)
 	}
 
+	credentials := newFileWatch(credentialFiles(cfg))
 	hostClient, localClient, err := buildClients(cfg)
 	if err != nil {
 		log.Fatal(err)
@@ -113,11 +116,19 @@ func main() {
 	if c.bridgeVerifier != nil && cfg.bridgeAudience == "" {
 		log.Printf("warning: BRIDGE_AUDIENCE is not set; tokens issued for other services are accepted")
 	}
+	if cfg.syncMode == modePush && len(allowedTargetIDs) == 0 {
+		log.Printf("warning: ALLOWED_SYNC_TARGETS is not set; anyone who can edit Secrets in a source namespace can create Secrets in every namespace except kube-*")
+	}
+	if cfg.sourceProvider == sourceProviderBridge && strings.HasPrefix(cfg.bridgeBaseURL, "http://") {
+		log.Printf("warning: BRIDGE_BASE_URL uses http; secrets and tokens are sent unencrypted")
+	}
 	if cfg.syncMode == modeSource && c.bridgeVerifier == nil {
 		log.Printf("warning: BRIDGE_TRUST_ISSUERS is not set; all source requests will be rejected")
 	}
 	log.Printf("config mode=%s sourceProvider=%s sourceNamespace=%q targetNamespace=%q deletePolicy=%s resyncInterval=%s allowedTargets=%d",
 		cfg.syncMode, cfg.sourceProvider, cfg.sourceNamespace, cfg.targetNamespace, cfg.defaultDeletePolicy, cfg.resyncInterval, len(allowedTargetIDs))
+
+	go credentials.run(ctx, credentialCheckInterval, stop)
 
 	httpDone := make(chan error, 1)
 	go func() {

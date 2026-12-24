@@ -4,6 +4,8 @@ kind: Service
 metadata:
   name: {{ include "secret-sync-controller.fullname" . }}
   namespace: {{ .Release.Namespace }}
+  labels:
+    app: {{ include "secret-sync-controller.fullname" . }}
 spec:
   type: {{ .Values.service.type }}
   publishNotReadyAddresses: {{ .Values.service.publishNotReadyAddresses }}

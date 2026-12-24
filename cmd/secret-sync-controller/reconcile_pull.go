@@ -31,7 +31,11 @@ func (c *controller) reconcilePull(ctx context.Context, src *corev1.Secret) erro
 
 	var errs []error
 	for _, target := range targets {
-		if targetErr := c.validatePullTarget(src, target); targetErr != nil {
+		targetErr := c.validatePullTarget(src, target)
+		if targetErr == nil {
+			targetErr = c.checkProtectedNamespace(target)
+		}
+		if targetErr != nil {
 			c.logVerbosef("block pull target source=%s/%s target=%s: %v", src.Namespace, src.Name, target.ID(), targetErr)
 			c.emitWarningEvent(ctx, src, eventReasonTargetBlocked, targetErr.Error())
 			errs = append(errs, permanentError{targetErr})

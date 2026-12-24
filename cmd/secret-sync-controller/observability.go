@@ -6,9 +6,37 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// keySet is a concurrency-safe set. The zero value is ready to use.
+type keySet struct {
+	mu   sync.Mutex
+	keys map[string]struct{}
+}
+
+func (s *keySet) add(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.keys == nil {
+		s.keys = map[string]struct{}{}
+	}
+	s.keys[key] = struct{}{}
+}
+
+func (s *keySet) remove(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.keys, key)
+}
+
+func (s *keySet) len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.keys)
+}
 
 type metricsState struct {
 	reconcileTotal     atomic.Uint64
@@ -80,6 +108,7 @@ func (c *controller) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"last_success_unixtime":  c.metrics.lastSuccessUnix.Load(),
 		"last_error_unixtime":    c.metrics.lastErrorUnix.Load(),
 		"last_error_category":    lastError,
+		"failing_sources":        c.failing.len(),
 		"last_duration_seconds":  float64(c.metrics.lastDurationNanos.Load()) / float64(time.Second),
 		"reconcile_total":        c.metrics.reconcileTotal.Load(),
 		"reconcile_errors_total": c.metrics.reconcileErrors.Load(),
@@ -115,6 +144,7 @@ func (c *controller) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	writeMetric(w, "secret_sync_last_success_unixtime", "gauge", c.metrics.lastSuccessUnix.Load())
 	writeMetric(w, "secret_sync_last_error_unixtime", "gauge", c.metrics.lastErrorUnix.Load())
 	writeMetric(w, "secret_sync_last_duration_seconds", "gauge", float64(c.metrics.lastDurationNanos.Load())/float64(time.Second))
+	writeMetric(w, "secret_sync_failing_sources", "gauge", c.failing.len())
 	writeMetric(w, "secret_sync_ready", "gauge", boolToMetric(c.ready.Load()))
 	fmt.Fprintf(w, "# TYPE secret_sync_mode_info gauge\nsecret_sync_mode_info{mode=%q,source_provider=%q} 1\n", c.cfg.syncMode, c.cfg.sourceProvider)
 	fmt.Fprintf(w, "# TYPE secret_sync_build_info gauge\nsecret_sync_build_info{version=%q} 1\n", Version)

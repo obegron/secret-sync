@@ -1,0 +1,23 @@
+{{ include "secret-sync-controller.fullname" . }} {{ .Chart.AppVersion }} is running in {{ .Values.controller.syncMode }} mode.
+{{- if eq .Values.controller.syncMode "source" }}
+{{- if not .Values.controller.bridgeTrustIssuers }}
+
+WARNING: controller.bridgeTrustIssuers is not set, so every request is rejected.
+{{- end }}
+{{- else }}
+
+Opt a Secret in on the source side:
+
+  kubectl -n <namespace> annotate secret <name> \
+    'obegron.github.io/secret-sync-targets=[{"kind":"cluster","namespace":"<target>"}]'
+  kubectl -n <namespace> label secret <name> obegron.github.io/secret-sync-enabled=true
+
+If a copy does not appear, check the events of the source Secret and:
+
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "secret-sync-controller.fullname" . }}
+{{- if and (eq .Values.controller.syncMode "push") (not .Values.controller.allowedSyncTargets) }}
+
+WARNING: controller.allowedSyncTargets is not set. Anyone who can edit Secrets in a
+source namespace can create Secrets in every namespace except kube-*.
+{{- end }}
+{{- end }}

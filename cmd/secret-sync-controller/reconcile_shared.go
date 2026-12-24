@@ -199,6 +199,20 @@ func deleteTargetSecret(ctx context.Context, client kubernetes.Interface, existi
 	return client.CoreV1().Secrets(existing.Namespace).Delete(ctx, existing.Name, options)
 }
 
+// checkProtectedNamespace blocks the namespaces reserved for Kubernetes unless an
+// administrator listed them. Otherwise a user who can only edit Secrets in one
+// namespace could, for example, create a bootstrap token in kube-system. It is
+// not applied to deletes, so copies made before this check can be cleaned up.
+func (c *controller) checkProtectedNamespace(target syncTarget) error {
+	if !strings.HasPrefix(target.Namespace, "kube-") || c.isTargetAllowed(target) {
+		return nil
+	}
+	if c.cfg.syncMode == modePull && target.Namespace == c.cfg.targetNamespace {
+		return nil
+	}
+	return fmt.Errorf("target %q is blocked: %s is a system namespace; add it to ALLOWED_SYNC_TARGETS to allow it", target.ID(), target.Namespace)
+}
+
 func (c *controller) isTargetAllowed(target syncTarget) bool {
 	if _, ok := c.allowedTargetIDs[target.ID()]; ok {
 		return true

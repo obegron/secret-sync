@@ -570,3 +570,49 @@ func TestReconcileInvalidTargetsFail(t *testing.T) {
 		t.Fatalf("reconcileTotal = %d, want 1", got)
 	}
 }
+
+func TestSystemNamespacesAreProtected(t *testing.T) {
+	const target = `[{"kind":"cluster","namespace":"kube-system"}]`
+	allowed := map[string]struct{}{"cluster/kube-system": {}}
+	tests := []struct {
+		name    string
+		cfg     runtimeConfig
+		allowed map[string]struct{}
+		want    bool
+	}{
+		{name: "push", cfg: runtimeConfig{syncMode: modePush}},
+		{name: "push allowed", cfg: runtimeConfig{syncMode: modePush}, allowed: allowed, want: true},
+		{name: "push ignores target namespace setting", cfg: runtimeConfig{syncMode: modePush, targetNamespace: "kube-system"}},
+		{name: "pull", cfg: runtimeConfig{syncMode: modePull, targetNamespace: "app"}},
+		{name: "pull configured target", cfg: runtimeConfig{syncMode: modePull, targetNamespace: "kube-system"}, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset()
+			ctrl := &controller{hostClient: client, localClient: client, cfg: tt.cfg, allowedTargetIDs: tt.allowed}
+			s := ctrl.pushSync()
+			if tt.cfg.syncMode == modePull {
+				s = ctrl.pullSync()
+			}
+			src := sourceSecret(target)
+			err := ctrl.syncSource(context.Background(), s, newSourceTracker(), sourceKey(src), src)
+			if got := secretExists(t, client, "kube-system", src.Name); got != tt.want {
+				t.Fatalf("copy exists = %v, want %v (error: %v)", got, tt.want, err)
+			}
+			if got := ctrl.failing.len(); (got == 0) != tt.want {
+				t.Fatalf("failing sources = %d, want failure = %v", got, !tt.want)
+			}
+		})
+	}
+}
+
+func TestBridgeExposesOnlyNeededMetadata(t *testing.T) {
+	src := sourceSecret(`[]`)
+	src.Labels["app"] = "x"
+	src.Annotations["kubectl.kubernetes.io/last-applied-configuration"] = "sensitive"
+	got := bridgeSecretFromCore(src)
+	want := map[string]string{annSyncTargets: `[]`}
+	if !reflect.DeepEqual(got.Annotations, want) || !reflect.DeepEqual(got.Labels, map[string]string{labelSyncEnabled: "true"}) {
+		t.Fatalf("metadata = %v %v", got.Labels, got.Annotations)
+	}
+}
