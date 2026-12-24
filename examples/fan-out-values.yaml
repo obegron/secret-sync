@@ -1,6 +1,7 @@
-# Values for secret-sync-controller when an operator writes to vault-secrets.
+# Values for secret-sync-controller when a secret operator writes to one
+# namespace, here "secret-store", and the Secrets are copied to other namespaces.
 controller:
-  sourceNamespace: vault-secrets
+  sourceNamespace: secret-store
   allowedSyncTargets: |
     [
       {"kind": "cluster", "namespace": "team-1"},

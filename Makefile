@@ -42,7 +42,7 @@ VCLUSTER_HOST_ACCESS_SECRET ?= secret-sync-host-access
 VCLUSTER_HOST_ACCESS_SA ?= secret-sync-vcluster-host
 VCLUSTER_BRIDGE_AUDIENCE ?= secret-sync
 
-.PHONY: help tidy tidy-check fmt fmt-check vet test test-race check helm-lint package-chart build build-oidc-helper docker-build-local docker-build docker-push show-version set-version scan-image run run-oidc-helper clean check-tools integration-up integration-test integration-test-pull integration-test-vcluster integration-test-vcluster-bridge integration-test-collision integration-test-vault integration-test-setups-vcluster integration-down
+.PHONY: help tidy tidy-check fmt fmt-check vet test test-race check helm-lint package-chart build build-oidc-helper docker-build-local docker-build docker-push show-version set-version scan-image run run-oidc-helper clean check-tools integration-up integration-test integration-test-pull integration-test-vcluster integration-test-vcluster-bridge integration-test-collision integration-test-fan-out integration-test-setups-vcluster integration-down
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "; print "Targets:"} /^[a-zA-Z0-9_.-]+:.*## / {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -747,8 +747,8 @@ integration-test-collision: integration-up ## Run push-mode collision test for r
 	echo "$$reasons_b" | grep -q 'SyncTargetOwnershipConflict'; \
 	echo "integration collision test passed"
 
-integration-test-vault: check-tools ## Test the documented Vault fan-out setup on its own cluster
-	test/setups.sh vault
+integration-test-fan-out: check-tools ## Test the documented fan-out setup on its own cluster
+	test/setups.sh fan-out
 
 integration-test-setups-vcluster: check-tools ## Test the documented vcluster and remote pull setups on their own cluster
 	test/setups.sh vcluster

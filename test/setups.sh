@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 # Tests the setups documented in docs/setups.md with the files in examples/.
-# Usage: test/setups.sh vault|vcluster
+# Usage: test/setups.sh fan-out|vcluster
 # Uses its own k3d cluster and kubeconfig; set KEEP=1 to keep the cluster.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-setup=${1:?usage: test/setups.sh vault|vcluster}
+setup=${1:?usage: test/setups.sh fan-out|vcluster}
 cluster="secret-sync-${setup}"
 image=secret-sync-controller:setups
 chart=charts/secret-sync-controller
 image_args=(--set image.repository="${image%:*}" --set image.tag="${image#*:}")
-vault_image=hashicorp/vault:2.2
 tmp=$(mktemp -d)
 export KUBECONFIG="$tmp/kubeconfig"
 forward_pid=
@@ -57,52 +56,38 @@ create_cluster() {
   k3d image import -c "$cluster" "$image"
 }
 
-test_vault() {
-  for namespace in vault vault-secrets team-1 team-2; do kubectl create namespace "$namespace"; done
+test_fan_out() {
+  local operator
+  for namespace in secret-store team-1 team-2; do kubectl create namespace "$namespace"; done
 
-  # A throwaway Vault in dev mode with Kubernetes auth.
-  kubectl -n vault create serviceaccount vault
-  kubectl create clusterrolebinding vault-token-review --clusterrole=system:auth-delegator --serviceaccount=vault:vault
-  kubectl -n vault run vault --image="$vault_image" --port=8200 --expose \
-    --overrides='{"spec":{"serviceAccountName":"vault"}}' \
-    --env=VAULT_ADDR=http://127.0.0.1:8200 --env=VAULT_TOKEN=root \
-    -- server -dev -dev-root-token-id=root -dev-listen-address=0.0.0.0:8200
-  kubectl -n vault wait --for=condition=Ready pod/vault --timeout=120s
-  vault() { kubectl -n vault exec -i vault -- vault "$@"; }
-  wait_for "vault is up" 60 vault status
-  vault auth enable kubernetes
-  vault write auth/kubernetes/config kubernetes_host=https://kubernetes.default.svc
-  echo 'path "secret/data/db" { capabilities = ["read"] }' | vault policy write db -
-  vault write auth/kubernetes/role/shared-reader policies=db audience=vault ttl=1h \
-    bound_service_account_names=vault-reader bound_service_account_namespaces=vault-secrets
-  vault kv put -mount=secret db password=one
+  # Stands in for a secret operator: one identity that can only write to secret-store.
+  kubectl -n secret-store create serviceaccount operator
+  kubectl -n secret-store create role operator --resource=secrets --verb=get,create,patch
+  kubectl -n secret-store create rolebinding operator --role=operator --serviceaccount=secret-store:operator
+  operator=(kubectl --as=system:serviceaccount:secret-store:operator)
 
-  helm upgrade --install vault-secrets-operator vault-secrets-operator \
-    --repo https://helm.releases.hashicorp.com \
-    --namespace vault-secrets-operator --create-namespace \
-    --set defaultVaultConnection.enabled=true \
-    --set defaultVaultConnection.address=http://vault.vault:8200 --wait --timeout 4m >/dev/null
-  kubectl apply -f examples/vault-secrets-operator.yaml
   helm upgrade --install secret-sync-controller "$chart" \
     --namespace secret-sync-system --create-namespace \
-    -f examples/vault-values.yaml "${image_args[@]}" --wait --timeout 2m >/dev/null
+    -f examples/fan-out-values.yaml "${image_args[@]}" --wait --timeout 2m >/dev/null
 
+  "${operator[@]}" apply -f examples/fan-out-secret.yaml
   wait_for "copy in team-1" 60 copy_is "$KUBECONFIG" team-1 db-credentials password one
   wait_for "copy in team-2" 60 copy_is "$KUBECONFIG" team-2 db-credentials password one
-  vault kv put -mount=secret db password=two
-  wait_for "rotation reaches team-1" 60 copy_is "$KUBECONFIG" team-1 db-credentials password two
+  if "${operator[@]}" -n team-1 get secret db-credentials >/dev/null 2>&1; then
+    echo "FAIL: the operator identity should have no access to team-1"
+    return 1
+  fi
+
+  "${operator[@]}" -n secret-store patch secret db-credentials -p '{"stringData":{"password":"two"}}'
+  wait_for "changed value reaches team-1" 60 copy_is "$KUBECONFIG" team-1 db-credentials password two
 
   kubectl delete namespace team-2 --timeout=60s
   kubectl create namespace team-2
   wait_for "recreated namespace is refilled" 90 copy_is "$KUBECONFIG" team-2 db-credentials password two
 
-  kubectl -n vault-secrets patch vaultstaticsecret db-credentials --type merge -p \
-    '{"spec":{"destination":{"annotations":{"obegron.github.io/secret-sync-targets":"[{\"kind\":\"cluster\",\"namespace\":\"team-1\"}]"}}}}'
+  "${operator[@]}" -n secret-store patch secret db-credentials -p \
+    '{"metadata":{"annotations":{"obegron.github.io/secret-sync-targets":"[{\"kind\":\"cluster\",\"namespace\":\"team-1\"}]"}}}'
   wait_for "copy is removed from a dropped target" 60 missing team-2 db-credentials
-
-  identities=$(vault list -format=json identity/entity/id | grep -c '"')
-  [ "$identities" -eq 1 ] || { echo "FAIL: expected 1 Vault identity, got $identities"; return 1; }
-  echo "ok: one Vault identity in use"
 }
 
 install_vcluster() {
@@ -166,9 +151,9 @@ test_vcluster() {
 }
 
 case $setup in
-  vault | vcluster) ;;
+  fan-out | vcluster) ;;
   *) echo "unknown setup: $setup"; exit 2 ;;
 esac
 create_cluster
-"test_$setup"
+"test_${setup//-/_}"
 echo "$setup setup passed"

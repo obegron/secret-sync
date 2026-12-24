@@ -65,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        setup: [vault, vcluster]
+        setup: [fan-out, vcluster]
     env:
       K3S_IMAGE: rancher/k3s:v1.37.4-k3s1
       K3D_VERSION: v5.9.0

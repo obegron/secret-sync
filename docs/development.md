@@ -45,7 +45,7 @@ make integration-test-pull
 make integration-test-vcluster
 make integration-test-vcluster-bridge
 make integration-test-collision
-make integration-test-vault            # documented Vault setup, own cluster
+make integration-test-fan-out          # documented fan-out setup, own cluster
 make integration-test-setups-vcluster  # documented vcluster and remote pull setups, own cluster
 make integration-down
 ```

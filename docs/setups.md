@@ -1,6 +1,6 @@
 # Setups
 
-Each setup uses the files in [examples](../examples). The Vault, vcluster and remote pull setups are tested in CI with [test/setups.sh](../test/setups.sh).
+Each setup uses the files in [examples](../examples). The fan-out, vcluster and remote pull setups are tested in CI with [test/setups.sh](../test/setups.sh).
 
 All commands use the released chart:
 
@@ -8,29 +8,27 @@ All commands use the released chart:
 CHART=https://github.com/obegron/secret-sync/releases/download/v0.6.0/secret-sync-controller-0.6.0.tgz
 ```
 
-## Fan out from Vault
+## Fan out from one namespace
 
-[Vault Secrets Operator](https://developer.hashicorp.com/vault/docs/platform/k8s/vso) reads from Vault with one ServiceAccount and writes to one namespace. This controller copies the Secrets to the namespaces that need them.
+Many clusters get their Secrets from a central secret store through an operator. Often every namespace has its own login to the store. Instead, let the operator write to one namespace with one ServiceAccount, and let this controller copy the Secrets to the namespaces that need them.
 
-- Only one identity logs in to Vault. Creating or recreating a namespace or vcluster does not add another one.
-- Vault needs one role and one policy, instead of one for each namespace.
-- Rotated values reach the copies within seconds.
+- Only one identity logs in to the store. Creating or recreating a namespace or vcluster does not add another one.
+- The store needs one role and one policy, instead of one for each namespace.
+- Changed values reach the copies within seconds of the operator writing them.
 - Deleted and recreated namespaces are refilled within about a minute.
 
-1. Create the source namespace, and a Vault role bound to the ServiceAccount `vault-reader` in it:
+1. Create the namespace the operator writes to, and give only the operator and administrators access to it:
 
    ```bash
-   kubectl create namespace vault-secrets
-   vault write auth/kubernetes/role/shared-reader policies=db audience=vault ttl=1h \
-     bound_service_account_names=vault-reader bound_service_account_namespaces=vault-secrets
+   kubectl create namespace secret-store
    ```
 
-2. Apply [vault-secrets-operator.yaml](../examples/vault-secrets-operator.yaml). The important part is that the operator sets the label and the targets on the Secret it creates:
+2. Configure the operator to set the label and the targets on the Secrets it writes. The result should look like [fan-out-secret.yaml](../examples/fan-out-secret.yaml):
 
    ```yaml
-   destination:
+   metadata:
      name: db-credentials
-     create: true
+     namespace: secret-store
      labels:
        obegron.github.io/secret-sync-enabled: "true"
      annotations:
@@ -38,19 +36,17 @@ CHART=https://github.com/obegron/secret-sync/releases/download/v0.6.0/secret-syn
          [{"kind":"cluster","namespace":"team-1"},{"kind":"cluster","namespace":"team-2"}]
    ```
 
-3. Install the controller with [vault-values.yaml](../examples/vault-values.yaml), which limits it to that source namespace and to the listed targets:
+3. Install the controller with [fan-out-values.yaml](../examples/fan-out-values.yaml), which limits it to that source namespace and to the listed targets:
 
    ```bash
    helm upgrade --install secret-sync-controller "$CHART" \
-     --namespace secret-sync-system --create-namespace -f examples/vault-values.yaml
+     --namespace secret-sync-system --create-namespace -f examples/fan-out-values.yaml
    ```
 
 Things to know:
 
-- Everyone who can read Secrets in a target namespace can read the copy. Vault policies and audit logs only see the one identity, so Kubernetes RBAC now decides who gets which Secret.
-- Workloads that need their own Vault identity, or dynamic credentials per workload, should keep talking to Vault directly.
-- How Vault clients are counted and what your license allows depends on your agreement with HashiCorp.
-- Any operator that can set labels and annotations on the Secrets it writes works the same way.
+- Everyone who can read Secrets in a target namespace can read the copy. Policies and audit logs of the store only see the one identity, so Kubernetes RBAC decides who gets which Secret.
+- Workloads that need their own identity or their own dynamic credentials should keep talking to the store directly.
 
 ## Push into a vcluster
 
@@ -74,7 +70,7 @@ One controller runs next to the vcluster on the host and copies Secrets from the
 
 When the vcluster is recreated, its kubeconfig Secret changes. The controller restarts with the new one and fills the new vcluster. That takes a few minutes at most, mainly because the kubelet updates mounted Secrets with a delay.
 
-Combined with the Vault setup, let the operator write to `team-a`, or let one controller fan out from `vault-secrets` to the host namespaces. A copy is not a source for other controllers, because it does not carry the `secret-sync-enabled` label.
+To combine this with the fan-out setup, let the operator write to `team-a`. A copy is not a source for other controllers, because it does not carry the `secret-sync-enabled` label.
 
 ## Pull from another cluster
 
